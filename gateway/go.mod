@@ -3,7 +3,7 @@ module github.com/ChadDahlgren/chaio-crewchief/gateway
 go 1.26.9
 
 require (
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.60.1
 )
