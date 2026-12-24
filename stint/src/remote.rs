@@ -13,7 +13,7 @@ use std::path::Path;
 fn remote_repo(path: &Path) -> Repo {
     let inner = path.join(".stint");
     let dir = if inner.join("head").exists() { inner } else { path.to_path_buf() };
-    Repo { root: path.to_path_buf(), dir, trees: Default::default(), packs: Default::default(), known: Default::default() }
+    Repo { root: path.to_path_buf(), dir, trees: Default::default(), packs: Default::default(), known: Default::default(), pieces: Default::default(), piece_maps: Default::default() }
 }
 
 fn copy_dir_missing(src: &Path, dst: &Path, nested: bool) -> Res<usize> {
@@ -189,7 +189,6 @@ pub fn cmd_pull(c: &Ctx, remote: &str) -> Res<Out> {
     let local = c.r.view()?;
     let mut notes = vec![];
     let mut moved: Vec<(String, String, String)> = vec![];
-    let mut merges: Vec<(String, Commit)> = vec![];
     let mut conflicted: Vec<(String, String, String, Flat, Vec<String>)> = vec![];
     for (line, rt) in &rv.lines {
         let lt = local.lines.get(line).cloned().unwrap_or_default();
@@ -203,22 +202,12 @@ pub fn cmd_pull(c: &Ctx, remote: &str) -> Res<Out> {
         // Both sides landed changes. Merge them; store conflicts if there are any.
         let base = merge_base(&c.r, &lt, rt);
         let m = c.r.merge_trees(&c.r.tree_of(&base)?, &c.r.tree_of(&lt)?, &c.r.tree_of(rt)?, "this repository", "the remote")?;
-        if m.conflicts.is_empty() {
-            let tree = c.r.put_tree(&m.tree)?;
-            let cm = Commit { kind: "merge".into(), tree, parents: vec![lt.clone(), rt.clone()], intent: format!("Merge line {line} from {remote}"), author: whoami(), time: now(), ..Default::default() };
-            merges.push((line.clone(), cm));
-        } else {
-            conflicted.push((line.clone(), lt, rt.clone(), m.tree, m.conflicts));
-        }
+        // A merge of two verified lines is a new, unverified state. It goes
+        // into a workspace and lands through the checks like any change.
+        conflicted.push((line.clone(), lt, rt.clone(), m.tree, m.conflicts));
     }
     let mut made_ws = vec![];
-    let mut final_moves = moved.clone();
-    let mut merge_ids = vec![];
-    for (line, cm) in &merges {
-        let id = c.r.put_json("commit", cm)?;
-        final_moves.push((line.clone(), cm.parents[0].clone(), id.clone()));
-        merge_ids.push(id);
-    }
+    let final_moves = moved.clone();
     let mut snaps = vec![];
     for (line, lt, rt, tree, conflicts) in &conflicted {
         let th = c.r.put_tree(tree)?;
@@ -255,10 +244,22 @@ pub fn cmd_pull(c: &Ctx, remote: &str) -> Res<Out> {
     })?;
     for w in &made_ws {
         c.create_workspace_dir(w)?;
-        notes.push(format!(
-            "Line {} was changed here and on the remote, and the changes conflict. The merge is saved in workspace {}:\n  {}\nSettle the conflicts there and run stint land.",
-            w.line, w.name, w.path
-        ));
+        if !w.conflicts.is_empty() {
+            notes.push(format!(
+                "Line {} was changed here and on the remote, and the changes conflict. The merge is saved in workspace {}:\n  {}\nSettle the conflicts there and run stint land.",
+                w.line, w.name, w.path
+            ));
+            continue;
+        }
+        // No conflicts: land the merge now, through the checks.
+        let mc = Ctx { r: c.r.clone(), ws: w.name.clone() };
+        match crate::verify::cmd_land(&mc, "", false) {
+            Ok(o) => notes.push(format!("Line {} was changed here and on the remote. The two merged cleanly and the result passed the checks:\n{}", w.line, o.text)),
+            Err(f) => notes.push(format!(
+                "Line {} was changed here and on the remote. They merged without conflicts, but the combined result did not pass, so it was NOT landed. It is in workspace {}:\n  {}\n{}",
+                w.line, w.name, w.path, f.error
+            )),
+        }
     }
     for (line, old, new) in &final_moves {
         crate::gitbridge::export_line(&c.r, line);
@@ -267,9 +268,6 @@ pub fn cmd_pull(c: &Ctx, remote: &str) -> Res<Out> {
         } else {
             notes.push(format!("Line {line} advanced to {}.", short(new)));
         }
-    }
-    if !merge_ids.is_empty() {
-        notes.push("Both sides had landed changes; they merged cleanly. Run stint verify to check the combined state.".into());
     }
     if notes.is_empty() {
         notes.push("Already up to date.".into());

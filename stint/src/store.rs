@@ -239,6 +239,10 @@ pub struct Repo {
     /// Ids of view pieces this process has read or written, so an unchanged
     /// piece is never written twice.
     pub known: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// Task pieces already parsed by this process. Most pieces are the same
+    /// from one view to the next, so each is read once.
+    pub pieces: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<BTreeMap<String, Task>>>>,
+    pub piece_maps: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<BTreeMap<String, String>>>>,
     /// Pack indexes, loaded on first use.
     pub packs: std::cell::RefCell<Option<Vec<crate::pack::Pack>>>,
 }
@@ -278,7 +282,7 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Res<()> {
 
 impl Repo {
     pub fn at(root: &Path) -> Repo {
-        Repo { root: root.to_path_buf(), dir: root.join(".stint"), trees: Default::default(), packs: Default::default(), known: Default::default() }
+        Repo { root: root.to_path_buf(), dir: root.join(".stint"), trees: Default::default(), packs: Default::default(), known: Default::default(), pieces: Default::default(), piece_maps: Default::default() }
     }
 
     fn obj_path(&self, hash: &str) -> PathBuf {
@@ -378,6 +382,9 @@ impl Repo {
                 }
             }
         }
+        found.extend(self.packed_prefix(prefix));
+        found.sort();
+        found.dedup();
         match found.len() {
             1 => Ok(found.remove(0)),
             0 => fail(format!("nothing matches id {prefix:?}"), &[]),
@@ -417,12 +424,28 @@ impl Repo {
         let sv: StoredView = self.get_json(hash, "view")?;
         let mut v = View { lines: sv.lines, workspaces: sv.workspaces, tasks: sv.tasks };
         for mid_id in sv.task_pieces.values() {
-            let mid: BTreeMap<String, String> = self.get_json(mid_id, "taskmap")?;
-            self.known.borrow_mut().insert(mid_id.clone());
+            let cached = self.piece_maps.borrow().get(mid_id).cloned();
+            let mid = match cached {
+                Some(m) => m,
+                None => {
+                    let m: std::rc::Rc<BTreeMap<String, String>> = std::rc::Rc::new(self.get_json(mid_id, "taskmap")?);
+                    self.known.borrow_mut().insert(mid_id.clone());
+                    self.piece_maps.borrow_mut().insert(mid_id.clone(), m.clone());
+                    m
+                }
+            };
             for leaf_id in mid.values() {
-                let leaf: BTreeMap<String, Task> = self.get_json(leaf_id, "tasks")?;
-                self.known.borrow_mut().insert(leaf_id.clone());
-                v.tasks.extend(leaf);
+                let cached = self.pieces.borrow().get(leaf_id).cloned();
+                let leaf = match cached {
+                    Some(l) => l,
+                    None => {
+                        let l: std::rc::Rc<BTreeMap<String, Task>> = std::rc::Rc::new(self.get_json(leaf_id, "tasks")?);
+                        self.known.borrow_mut().insert(leaf_id.clone());
+                        self.pieces.borrow_mut().insert(leaf_id.clone(), l.clone());
+                        l
+                    }
+                };
+                v.tasks.extend(leaf.iter().map(|(k, t)| (k.clone(), t.clone())));
             }
         }
         Ok(v)

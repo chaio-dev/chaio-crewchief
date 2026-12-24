@@ -172,7 +172,7 @@ impl Ctx {
         let w = self.get_ws(&v)?;
         let path = Path::new(&w.path);
         if !path.is_dir() {
-            return fail(format!("the directory of workspace {:?} is missing: {}", w.name, w.path), &["stint undo"]);
+            return fail(format!("the directory of workspace {:?} is missing: {}", w.name, w.path), &[&format!("stint restore {}   (run from {})", w.name, self.r.root.display())]);
         }
         let (flat, withheld) = self.r.scan(path, &w.name)?;
         let tree = self.r.put_tree(&flat)?;
@@ -428,7 +428,7 @@ pub fn cmd_status(c: &Ctx) -> Res<Out> {
         s += &format!("  check {name:<14} {state}\n");
     }
     if !withheld.is_empty() {
-        s += &format!("Withheld as probable secrets (never stored): {}\n", withheld.join(", "));
+        s += &format!("Withheld as probable secrets (never stored): {}\n  If one of these is not a secret, list it in .stintallow\n", withheld.join(", "));
     }
     let checks_json: Vec<Value> = checks.iter().map(|(n, st, req)| json!({"name": n, "state": st, "required": req})).collect();
     out(
@@ -643,19 +643,27 @@ impl Ctx {
 
 /// Empties a finished workspace directory but leaves the directory itself, so
 /// a shell or agent still standing in it is not left in a deleted directory.
-pub fn clear_workspace_dir(path: &Path) {
-    let Ok(rd) = fs::read_dir(path) else { return };
-    for e in rd.flatten() {
-        if e.file_name() == ".stint-ws" {
-            continue;
-        }
-        let p = e.path();
-        if fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
-            let _ = fs::remove_dir_all(&p);
-        } else {
-            let _ = fs::remove_file(&p);
-        }
+/// Only files stint holds a copy of are removed. Anything it does not store
+/// (withheld secrets, ignored files) is somebody's only copy and stays.
+/// Returns how many such files were left.
+pub fn clear_workspace_dir(r: &Repo, path: &Path, tracked: &Flat) -> usize {
+    let _ = r.materialize(path, tracked, &Flat::new());
+    fn count(p: &Path) -> usize {
+        let Ok(rd) = fs::read_dir(p) else { return 0 };
+        rd.flatten().map(|e| if e.path().is_dir() && !e.path().is_symlink() { count(&e.path()) } else if e.file_name() == ".stint-ws" { 0 } else { 1 }).sum()
     }
+    count(path)
+}
+
+/// Recreates the directory of a workspace whose directory was deleted by hand.
+pub fn cmd_restore(c: &Ctx, name: &str) -> Res<Out> {
+    let v = c.r.view()?;
+    let Some(w) = v.workspaces.get(name) else { return fail(format!("there is no open workspace named {name:?}"), &["stint workspaces"]) };
+    if Path::new(&w.path).join(".stint-ws").exists() && name != "home" {
+        return fail(format!("workspace {name} still has its directory: {}", w.path), &[]);
+    }
+    c.create_workspace_dir(w)?;
+    out(format!("Restored workspace {name} from its last checkpoint:\n  {}", w.path), json!({"workspace": name, "path": w.path}))
 }
 
 thread_local! {
@@ -770,7 +778,10 @@ pub fn cmd_abandon(c: &Ctx, reason: &str) -> Res<Out> {
         // The home directory is the person's own; roll its files back to the line.
         c.r.materialize(Path::new(&w.path), &c.r.tree_of(&w.head)?, &c.r.tree_of(&w.base)?)?;
     } else {
-        clear_workspace_dir(Path::new(&w.path));
+        let kept = clear_workspace_dir(&c.r, Path::new(&w.path), &c.r.tree_of(&w.head)?);
+        if kept > 0 {
+            text += &format!("\n{kept} file(s) stint does not store (secrets, ignored files) were left in {}", w.path);
+        }
         let v = c.r.view()?;
         let siblings: Vec<&Workspace> = v.workspaces.values().filter(|o| o.task == w.task).collect();
         text += "\nThe workspace directory was emptied.";
@@ -790,7 +801,8 @@ pub fn cmd_workspaces(c: &Ctx) -> Res<Out> {
     let mut list = vec![];
     for (name, w) in &v.workspaces {
         let intent = v.tasks.get(&w.task).map(|t| t.intent.clone()).unwrap_or_default();
-        s += &format!("{} {:<28} {}\n    {}\n", if *name == c.ws { "*" } else { " " }, name, intent, w.path);
+        let gone = if Path::new(&w.path).is_dir() { "" } else { "   (directory missing: stint restore <name>)" };
+        s += &format!("{} {:<28} {}\n    {}{gone}\n", if *name == c.ws { "*" } else { " " }, name, intent, w.path);
         list.push(json!({"name": name, "path": w.path, "task": w.task, "intent": intent, "line": w.line,
                          "behind": v.lines.get(&w.line) != Some(&w.base), "conflicts": w.conflicts.len()}));
     }

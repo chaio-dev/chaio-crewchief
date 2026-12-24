@@ -106,7 +106,7 @@ fn unapply<V: Clone + PartialEq>(cur: &mut BTreeMap<String, V>, before: &BTreeMa
     }
 }
 
-pub fn cmd_undo(c: &Ctx, target: &str, anyone: bool) -> Res<Out> {
+pub fn cmd_undo(c: &Ctx, target: &str, anyone: bool, allow_check_change: bool) -> Res<Out> {
     // Save every workspace first, so undo can never be the thing that loses work.
     let head = c.r.head_id()?;
     let (tid, top) = if target.is_empty() {
@@ -160,9 +160,43 @@ pub fn cmd_undo(c: &Ctx, target: &str, anyone: bool) -> Res<Out> {
     let mut post = View::default();
     let mut op = Op::new("undo", format!("Undo: {}", top.desc));
     op.undid = tid.clone();
+    // Undo is held to the same rule as landing: it may not quietly remove
+    // or alter a check that guards a line.
+    for (line, tip_after) in &after.lines {
+        let Some(tip_before) = before.lines.get(line) else { continue };
+        if tip_before == tip_after || allow_check_change {
+            continue;
+        }
+        let now_cfg = crate::verify::config_of(&c.r, &c.r.tree_of(tip_after)?)?;
+        let then_cfg = crate::verify::config_of(&c.r, &c.r.tree_of(tip_before)?)?;
+        let weakened: Vec<&String> = now_cfg.checks.iter().filter(|(n, d)| then_cfg.checks.get(*n) != Some(*d)).map(|(n, _)| n).collect();
+        if !weakened.is_empty() {
+            return fail(
+                format!("undoing \"{}\" would remove or alter the check(s) {:?} that guard line {line}. That needs an explicit decision.", top.desc, weakened),
+                &[&format!("stint undo {} --allow-check-change", short(&tid))],
+            );
+        }
+    }
     // All or nothing: an operation is reversed completely or not at all, so
     // the record can never describe half of it.
+    let mut holders: Vec<String> = vec![];
     c.r.update(op, |cur| {
+        // A landing can be taken back only while nobody has picked it up. Once
+        // another workspace is based on it, taking it back would leave that
+        // workspace carrying the change back in.
+        for (line, tip_after) in &after.lines {
+            if before.lines.get(line) == Some(tip_after) || cur.lines.get(line) != Some(tip_after) {
+                continue;
+            }
+            for (n, w) in &cur.workspaces {
+                if w.base == *tip_after && n != "home" && before.workspaces.get(n) == after.workspaces.get(n) {
+                    holders.push(n.clone());
+                }
+            }
+        }
+        if !holders.is_empty() {
+            return Ok(false);
+        }
         pre = cur.clone();
         unapply(&mut cur.lines, &before.lines, &after.lines, "line", &mut skipped);
         unapply(&mut cur.workspaces, &before.workspaces, &after.workspaces, "workspace", &mut skipped);
@@ -173,6 +207,12 @@ pub fn cmd_undo(c: &Ctx, target: &str, anyone: bool) -> Res<Out> {
         post = cur.clone();
         Ok(true)
     })?;
+    if !holders.is_empty() {
+        return fail(
+            format!("cannot undo \"{}\": workspace(s) {:?} have already brought that state in. Nothing was changed.", top.desc, holders),
+            &["stint revert <change>   (reverses the change as a new change; history stays true)"],
+        );
+    }
     if !skipped.is_empty() {
         let landed = top.kind == "land";
         let mut next = vec!["stint ops".to_string()];
@@ -191,7 +231,7 @@ pub fn cmd_undo(c: &Ctx, target: &str, anyone: bool) -> Res<Out> {
             (None, Some(w)) => c.create_workspace_dir(w)?,
             (Some(w), None) => {
                 if name != "home" {
-                    clear_workspace_dir(Path::new(&w.path));
+                    clear_workspace_dir(&c.r, Path::new(&w.path), &c.r.tree_of(&w.head).unwrap_or_default());
                 }
             }
             (Some(a), Some(b)) if a.head != b.head => c.r.materialize(Path::new(&b.path), &c.r.tree_of(&a.head)?, &c.r.tree_of(&b.head)?)?,
@@ -283,6 +323,26 @@ pub fn cmd_find(c: &Ctx, query: &str) -> Res<Out> {
 }
 
 impl Repo {
+    /// Every landed state reachable from a line tip, including those that
+    /// arrived through a merge with another repository. Newest first.
+    pub fn all_landed(&self, tip: &str) -> Res<Vec<(String, Commit)>> {
+        let mut out = vec![];
+        let mut seen = BTreeSet::new();
+        let mut todo = std::collections::VecDeque::from([tip.to_string()]);
+        while let Some(h) = todo.pop_front() {
+            if h.is_empty() || !seen.insert(h.clone()) {
+                continue;
+            }
+            let c = self.commit(&h)?;
+            if c.kind == "snapshot" {
+                continue;
+            }
+            todo.extend(c.parents.iter().cloned());
+            out.push((h, c));
+        }
+        Ok(out)
+    }
+
     /// Looks one path up in a stored tree without reading the whole tree.
     pub fn file_at(&self, commit: &Commit, path: &str) -> Res<Option<Entry>> {
         #[derive(serde::Deserialize)]
@@ -319,6 +379,7 @@ impl Repo {
         let mut pos: Vec<Option<usize>> = (0..n).map(Some).collect();
         let mut owner = vec![String::new(); n];
         let mut cur_entry = Some(entry);
+        let mut at_merge: Vec<(usize, usize, usize)> = vec![]; // (line, chain index, position in that state's file)
         for (i, (id, _)) in chain.iter().enumerate() {
             let parent_entry = match chain.get(i + 1) {
                 Some((_, pc)) => self.file_at(pc, path)?,
@@ -344,6 +405,9 @@ impl Repo {
                             None => {
                                 owner[k] = id.clone();
                                 pos[k] = None;
+                                if chain[i].1.parents.len() > 1 {
+                                    at_merge.push((k, i, j));
+                                }
                             }
                         }
                     }
@@ -352,6 +416,24 @@ impl Repo {
             cur_entry = parent_entry;
             if pos.iter().all(|p| p.is_none()) {
                 break;
+            }
+        }
+        // Lines that first appear at a merge came from the other side: follow it.
+        let mut by_merge: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        for (k, i, j) in at_merge {
+            by_merge.entry(i).or_default().push((k, j));
+        }
+        for (i, wanted) in by_merge {
+            let (_, mc) = &chain[i];
+            let Some(here) = self.file_at(mc, path)? else { continue };
+            let Ok((other_lines, other_owner)) = self.blame(&mc.parents[1], path) else { continue };
+            let here_text = String::from_utf8_lossy(&self.blob(&here.h)?).to_string();
+            let other_text = other_lines.concat();
+            let m = lcs_match(&split_lines(&here_text), &split_lines(&other_text));
+            for (k, j) in wanted {
+                if let Some(pj) = m.get(j).copied().flatten() {
+                    owner[k] = other_owner[pj].clone();
+                }
             }
         }
         Ok((lines, owner))
@@ -438,7 +520,7 @@ pub fn cmd_show(c: &Ctx, what: &str) -> Res<Out> {
     let v = c.r.view()?;
     let line = v.workspaces.get(&c.ws).map(|w| w.line.clone()).unwrap_or_else(|| "main".into());
     let tip = v.lines.get(&line).cloned().unwrap_or_default();
-    let chain = c.r.first_parents(tip, usize::MAX)?;
+    let chain = c.r.all_landed(&tip)?;
     let found = if what.is_empty() { chain.first() } else { chain.iter().find(|(id, cm)| cm.change == what || (what.len() >= 4 && id.starts_with(what))) };
     let Some((id, cm)) = found else { return fail(format!("no landed change on line {line} matches {what:?}"), &["stint log"]) };
     let before = match cm.parents.first() {
@@ -466,7 +548,7 @@ fn revert_once(c: &Ctx, what: &str) -> Res<Out> {
     let v = c.r.view()?;
     let line = v.workspaces.get(&c.ws).map(|w| w.line.clone()).unwrap_or_else(|| "main".into());
     let tip = v.lines.get(&line).cloned().unwrap_or_default();
-    let chain = c.r.first_parents(tip.clone(), usize::MAX)?;
+    let chain = c.r.all_landed(&tip)?;
     let Some((id, cm)) = chain.iter().find(|(id, cm)| cm.change == what || (what.len() >= 4 && id.starts_with(what))) else {
         return fail(format!("no landed change on line {line} matches {what:?}"), &["stint log"]);
     };

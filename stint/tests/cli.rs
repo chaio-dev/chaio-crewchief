@@ -144,12 +144,15 @@ fn delete_against_edit_needs_an_explicit_decision() {
 fn checks_gate_landing_and_evidence_is_reused() {
     let d = repo("checks");
     ok(&d, &["check", "add", "count", "--run", "echo ran >> ../../../runs.log 2>/dev/null || echo ran >> runs.log; test $(wc -l < a.txt) -ge 5", "--inputs", "a.txt"]);
+    ok(&d, &["check", "add", "b-exists", "--run", "test -s b.txt", "--inputs", "b.txt"]);
     ok(&d, &["land", "-m", "Require at least five lines in a.txt"]);
     // A change that does not touch the check's inputs reuses the evidence.
     let w = start(&d, "Touch b only");
     fs::write(w.join("b.txt"), "changed\n").unwrap();
     let r = js(&w, &["land"]);
-    assert_eq!(r["checks"][0]["reused"], true, "{r}");
+    assert_eq!(r["checks"][1]["check"], "count");
+    assert_eq!(r["checks"][1]["reused"], true, "{r}");
+    assert_eq!(r["checks"][0]["reused"], false, "the check that claims b.txt ran: {r}");
     // A change that breaks the check is refused, with the output.
     let w = start(&d, "Shorten a");
     fs::write(w.join("a.txt"), "one\n").unwrap();
@@ -161,7 +164,7 @@ fn checks_gate_landing_and_evidence_is_reused() {
     fs::write(w.join("a.txt"), "1\n2\n3\n4\n5\n6\n").unwrap();
     let r = js(&w, &["land"]);
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(r["checks"][0]["reused"], false);
+    assert_eq!(r["checks"][1]["reused"], false);
 }
 
 #[test]
@@ -330,6 +333,7 @@ fn a_folder_is_a_complete_remote() {
     ok(&d, &["push", hub.to_str().unwrap()]);
     assert!(bad(&e, &["push", hub.to_str().unwrap()]).contains("stint pull"));
     assert!(ok(&e, &["pull", hub.to_str().unwrap()]).contains("merged cleanly"));
+    assert!(ok(&e, &["show", &js(&d, &["log"])["history"][0]["change"].as_str().unwrap().to_string()]).contains("Top in d"), "changes that arrive by merge stay findable");
     assert_eq!(read(e.join("a.txt")), "ONE\ntwo\nthree\nfour\nfive\n");
     assert_eq!(read(e.join("b.txt")), "bee again\n");
     ok(&e, &["push", hub.to_str().unwrap()]);
@@ -530,4 +534,62 @@ fn the_line_can_be_read_without_a_workspace() {
     assert_eq!(ok(&d, &["cat", "b.txt"]), "new bee\n");
     assert_eq!(ok(&d, &["cat", "b.txt", "--at", &ch]), "new bee\n");
     assert!(bad(&d, &["log", "--all"]).contains("no option"));
+}
+
+#[test]
+fn evidence_is_not_reused_for_files_no_check_claims() {
+    let d = repo("unclaimed");
+    ok(&d, &["check", "add", "no-traps", "--run", "test ! -e trap.txt", "--inputs", "a.txt"]);
+    ok(&d, &["land", "-m", "Guard"]);
+    let w = start(&d, "Sneak a trap past reused evidence");
+    fs::write(w.join("trap.txt"), "boom\n").unwrap();
+    let r = js(&w, &["land"]);
+    assert_eq!(r["ok"], false, "the check must run again and fail: {r}");
+    assert!(!d.join("trap.txt").exists());
+}
+
+#[test]
+fn undo_and_pull_cannot_get_around_the_checks() {
+    let d = repo("gate");
+    ok(&d, &["check", "add", "t", "--run", "grep -q one a.txt"]);
+    ok(&d, &["land", "-m", "Guard"]);
+    assert!(bad(&d, &["undo"]).contains("--allow-check-change"));
+    // Two repositories whose changes each pass alone but fail together.
+    let hub = tmp("gate-hub");
+    ok(&d, &["push", hub.to_str().unwrap()]);
+    let e = tmp("gate-b");
+    ok(&e, &["clone", hub.to_str().unwrap(), e.to_str().unwrap()]);
+    ok(&d, &["check", "add", "pair", "--run", "! (grep -q LEFT a.txt && grep -q RIGHT b.txt)"]);
+    ok(&d, &["land", "-m", "Left and right must not both be set", "--allow-check-change"]);
+    ok(&d, &["push", hub.to_str().unwrap()]);
+    ok(&e, &["pull", hub.to_str().unwrap()]);
+    fs::write(d.join("a.txt"), "one LEFT\n").unwrap();
+    ok(&d, &["land", "-m", "Set left"]);
+    ok(&d, &["push", hub.to_str().unwrap()]);
+    fs::write(e.join("b.txt"), "RIGHT\n").unwrap();
+    ok(&e, &["land", "-m", "Set right"]);
+    let out = ok(&e, &["pull", hub.to_str().unwrap()]);
+    assert!(out.contains("NOT landed"), "{out}");
+    assert_eq!(read(e.join("a.txt")), "one\ntwo\nthree\nfour\nfive\n", "the line did not move to the failing merge");
+    assert!(bad(&e, &["push", hub.to_str().unwrap()]).contains("stint pull"));
+}
+
+#[test]
+fn secrets_are_recognised_by_content_and_never_deleted() {
+    let d = repo("secret-content");
+    let w = start(&d, "Config");
+    fs::write(w.join("settings.py"), "TOKEN = \"ghp_abcdefghijklmnopqrstuvwxyz0123456789\"\n").unwrap();
+    fs::write(w.join(".env"), "K=1\n").unwrap();
+    fs::write(w.join("b.txt"), "changed\n").unwrap();
+    assert!(ok(&w, &["status"]).contains("settings.py (contains what looks like a GitHub token)"));
+    assert!(ok(&w, &["land"]).contains("2 file(s) stint does not store"));
+    assert!(!d.join("settings.py").exists());
+    assert!(w.join(".env").exists() && w.join("settings.py").exists(), "the only copies are left where they were");
+    // A workspace directory deleted by hand can be brought back.
+    let w2 = start(&d, "Careless");
+    fs::write(w2.join("b.txt"), "work\n").unwrap();
+    ok(&w2, &["save"]);
+    fs::remove_dir_all(&w2).unwrap();
+    ok(&d, &["restore", "careless"]);
+    assert_eq!(read(w2.join("b.txt")), "work\n");
 }

@@ -64,23 +64,26 @@ def settle(ws):
             if "<<<<<<< " not in text:
                 continue
             out, mode = [], None
-            ours, theirs = [], []
+            ours, base, theirs = [], [], []
             for line in text.splitlines(keepends=True):
                 if line.startswith("<<<<<<< "):
-                    mode, ours, theirs = "ours", [], []
+                    mode, ours, base, theirs = "ours", [], [], []
                 elif line.startswith("||||||| ") and mode:
                     mode = "base"
                 elif line.startswith("=======") and mode:
                     mode = "theirs"
                 elif line.startswith(">>>>>>> ") and mode:
-                    out += ours + [l for l in theirs if l not in ours]
+                    # Read the ancestor: a line one side removed stays removed,
+                    # a line either side added is kept.
+                    out += [l for l in theirs if l in base and l in ours or l not in base]
+                    out += [l for l in ours if l not in base and l not in theirs]
                     mode = None
                 elif mode == "ours":
                     ours.append(line)
+                elif mode == "base":
+                    base.append(line)
                 elif mode == "theirs":
                     theirs.append(line)
-                elif mode == "base":
-                    pass
                 else:
                     out.append(line)
             open(p, "w").writelines(out)
@@ -174,9 +177,9 @@ def agent_loop(i):
             if ch: mine.append((ch, toks))
         elif r < 0.88 and mine:                        # revert one of my landed changes
             ch, toks = mine.pop(rng.randrange(len(mine)))
-            rc, d = stint(agent, ROOT, "revert", ch)
+            rc, d = stint(agent, ROOT, "revert", ch, expect=(0, 2))
             ws = d.get("path")
-            if rc == 0 and ws:
+            if rc in (0, 2) and ws:
                 if d.get("conflicts"):
                     stint(agent, ws, "abandon", "-m", "revert conflicted; leaving the change in")
                     mine.append((ch, toks))
@@ -203,7 +206,7 @@ def agent_loop(i):
                         present.difference_update(toks); absent.update(toks)
                     stint(agent, ws, "abandon", "-m", "undone on purpose")
                 else:
-                    with lock: counts["undo refused (others had built on it)"] += 1
+                    with lock: counts["undo refused (others had picked it up)"] += 1
                     mine.append((ch, toks))
         else:                                          # read-only questions
             stint(agent, ROOT, rng.choice(["log", "tasks", "workspaces", "ops"]))

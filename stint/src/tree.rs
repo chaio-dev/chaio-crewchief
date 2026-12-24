@@ -210,7 +210,51 @@ impl Matcher {
 
 /// Files that look like credentials are never captured, in any workspace.
 pub fn secret_matcher() -> Matcher {
-    Matcher::new(&[".env", ".env.*", "*.pem", "*.key", "id_rsa", "id_ed25519", "*.p12", ".netrc", "credentials.json"])
+    Matcher::new(&[".env", ".env.*", "*.env", "*.pem", "*.key", "id_rsa", "id_ed25519", "*.p12", "*.pfx", ".netrc", "credentials", "credentials.json", ".npmrc", ".pypirc"])
+}
+
+/// Recognises credentials by what they look like, whatever the file is called.
+/// Deliberately narrow: only shapes that are almost never anything else.
+pub fn looks_secret(data: &[u8]) -> Option<&'static str> {
+    if data.len() > 1 << 20 {
+        return None;
+    }
+    let Ok(s) = std::str::from_utf8(data) else { return None };
+    let run = |from: &str, min: usize, ok: fn(char) -> bool| -> bool {
+        s.match_indices(from).any(|(i, _)| s[i + from.len()..].chars().take_while(|c| ok(*c)).count() >= min)
+    };
+    let alnum: fn(char) -> bool = |c| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if s.contains("-----BEGIN") && s.contains("PRIVATE KEY-----") {
+        return Some("a private key");
+    }
+    if run("ghp_", 30, alnum) || run("github_pat_", 30, alnum) || run("gho_", 30, alnum) {
+        return Some("a GitHub token");
+    }
+    if run("sk-ant-", 20, alnum) || run("sk-proj-", 20, alnum) {
+        return Some("an API key");
+    }
+    if run("AKIA", 16, |c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+        return Some("an AWS access key");
+    }
+    if run("xoxb-", 20, alnum) || run("xoxp-", 20, alnum) {
+        return Some("a Slack token");
+    }
+    let lower = s.to_ascii_lowercase();
+    for name in ["aws_secret_access_key", "api_key", "apikey", "secret_key", "auth_token", "access_token", "password"] {
+        for (i, _) in lower.match_indices(name) {
+            // name, optional quote, = or :, then a long unbroken value
+            let rest = lower[i + name.len()..].trim_start_matches(['"', '\'', ' ']);
+            if let Some(v) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) {
+                let v = v.trim_start_matches([' ', '"', '\'']);
+                let len = v.chars().take_while(|c| c.is_ascii_alphanumeric() || "-_/+.".contains(*c)).count();
+                let has_digit = v.chars().take(len).any(|c| c.is_ascii_digit());
+                if len >= 20 && has_digit {
+                    return Some("a credential assignment");
+                }
+            }
+        }
+    }
+    None
 }
 
 fn load_ignore(dir: &Path) -> Matcher {
@@ -247,6 +291,7 @@ struct Scanner<'a> {
     flat: Flat,
     withheld: Vec<String>,
     dirty: bool,
+    allow: Matcher,
 }
 
 impl Scanner<'_> {
@@ -300,6 +345,12 @@ impl Scanner<'_> {
                 h
             } else {
                 let Ok(data) = fs::read(e.path()) else { continue };
+                if let Some(kind) = looks_secret(&data) {
+                    if !self.allow.matches(&rel) {
+                        self.withheld.push(format!("{rel} (contains what looks like {kind})"));
+                        continue;
+                    }
+                }
                 self.repo.put("blob", &data)?
             };
             self.flat.insert(rel.clone(), Entry { m: mode.into(), h: h.clone() });
@@ -334,6 +385,7 @@ impl Repo {
             flat: Flat::new(),
             withheld: vec![],
             dirty: false,
+            allow: Matcher::new(&fs::read_to_string(dir.join(".stintallow")).unwrap_or_default().lines().collect::<Vec<_>>()),
         };
         let had = sc.cache.len();
         sc.walk(dir, "")?;

@@ -129,7 +129,8 @@ impl Repo {
                 // A second look covers a pack written by another process
                 // after this one loaded its list.
                 let fresh = self.load_packs();
-                let same = self.packs.borrow().as_ref().map(|p| p.len() == fresh.len()).unwrap_or(false);
+                let names = |v: &Vec<Pack>| v.iter().map(|p| p.path.clone()).collect::<std::collections::BTreeSet<_>>();
+                let same = self.packs.borrow().as_ref().map(|p| names(p) == names(&fresh)).unwrap_or(false);
                 if attempt == 1 && same {
                     return None;
                 }
@@ -138,7 +139,9 @@ impl Repo {
             let packs = self.packs.borrow();
             for p in packs.as_ref().unwrap() {
                 if let Some((off, len)) = p.find(&id) {
-                    let mut f = fs::File::open(&p.path).ok()?;
+                    // A pack can be folded into a newer one at any moment; if this
+                    // one has gone, the second look finds the object's new home.
+                    let Ok(mut f) = fs::File::open(&p.path) else { break };
                     f.seek(SeekFrom::Start(off)).ok()?;
                     let mut buf = vec![0u8; len as usize];
                     f.read_exact(&mut buf).ok()?;
@@ -147,6 +150,24 @@ impl Repo {
             }
         }
         None
+    }
+
+    /// Ids of packed objects that begin with a hex prefix.
+    pub fn packed_prefix(&self, prefix: &str) -> Vec<String> {
+        *self.packs.borrow_mut() = Some(self.load_packs());
+        let Ok(first) = u8::from_str_radix(&prefix[..2], 16) else { return vec![] };
+        let mut out = vec![];
+        for p in self.packs.borrow().as_ref().unwrap() {
+            for rec in p.index.chunks(REC) {
+                if rec[0] == first {
+                    let hex: String = rec[..32].iter().map(|b| format!("{b:02x}")).collect();
+                    if hex.starts_with(prefix) {
+                        out.push(hex);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Gathers loose objects into one pack file. Objects stay immutable and
@@ -167,6 +188,24 @@ impl Repo {
         if found.is_empty() {
             return Ok((0, 0));
         }
+        // When small packs pile up, fold them all into the new one, so a
+        // lookup never has to search more than a handful.
+        let old = self.load_packs();
+        let fold = old.len() >= 12;
+        let mut carried: Vec<([u8; 32], Vec<u8>)> = vec![];
+        if fold {
+            for p in &old {
+                let Ok(mut f) = fs::File::open(&p.path) else { continue };
+                for rec in p.index.chunks(REC) {
+                    let off = u64::from_le_bytes(rec[32..40].try_into().unwrap());
+                    let len = u32::from_le_bytes(rec[40..44].try_into().unwrap());
+                    let mut buf = vec![0u8; len as usize];
+                    if f.seek(SeekFrom::Start(off)).is_ok() && f.read_exact(&mut buf).is_ok() {
+                        carried.push((rec[..32].try_into().unwrap(), buf));
+                    }
+                }
+            }
+        }
         found.sort();
         let name = new_id("p");
         let dir = self.dir.join("packs");
@@ -176,14 +215,20 @@ impl Repo {
         let mut index = Vec::with_capacity(found.len() * REC);
         let mut off = 0u64;
         let mut done = vec![];
+        let mut all: Vec<([u8; 32], Vec<u8>)> = carried;
         for (id, path) in &found {
             let Ok(data) = fs::read(path) else { continue };
-            out.write_all(&data)?;
+            all.push((*id, data));
+            done.push(path);
+        }
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all.dedup_by(|a, b| a.0 == b.0);
+        for (id, data) in &all {
+            out.write_all(data)?;
             index.extend_from_slice(id);
             index.extend_from_slice(&off.to_le_bytes());
             index.extend_from_slice(&(data.len() as u32).to_le_bytes());
             off += data.len() as u64;
-            done.push(path);
         }
         out.flush()?;
         out.get_ref().sync_all()?;
@@ -193,6 +238,12 @@ impl Repo {
         write_atomic(&dir.join(format!("{name}.idx")), &index, 0o444)?;
         for p in &done {
             let _ = fs::remove_file(p);
+        }
+        if fold {
+            for p in &old {
+                let _ = fs::remove_file(p.path.with_extension("idx"));
+                let _ = fs::remove_file(&p.path);
+            }
         }
         *self.packs.borrow_mut() = None;
         Ok((done.len(), off))

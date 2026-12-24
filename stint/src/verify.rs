@@ -176,12 +176,35 @@ impl CheckRun {
 /// are unchanged. `only` limits which checks; `rerun` ignores stored evidence.
 pub fn verify(c: &Ctx, w: &Workspace, cfg: &Config, flat: &Flat, only: &[String], rerun: bool, include_optional: bool) -> Res<Vec<CheckRun>> {
     let tree = c.r.commit(&w.head)?.tree;
+    // A check's declared inputs are a claim about what can affect it. A
+    // change that touches a file no check claims falls outside every such
+    // claim, so nothing proved earlier can be assumed to cover it: checks run
+    // again on the real state. The result is filed under a key that includes
+    // those files, so it is still reused when nothing changes.
+    let claimed: Vec<Matcher> = cfg.checks.values().filter(|d| !d.inputs.is_empty()).map(|d| Matcher::new(&d.inputs)).collect();
+    let all_claim = cfg.checks.values().any(|d| d.inputs.is_empty());
+    let mut unclaimed = blake3::Hasher::new();
+    let mut any_unclaimed = false;
+    if !all_claim {
+        let base = c.r.tree_of(&w.base)?;
+        for ch in diff_flat(&base, flat) {
+            if ch.path != CONFIG_FILE && !claimed.iter().any(|m| m.matches(&ch.path)) {
+                any_unclaimed = true;
+                let e = flat.get(&ch.path).map(|e| e.h.clone()).unwrap_or_default();
+                unclaimed.update(format!("{}\0{e}\0", ch.path).as_bytes());
+            }
+        }
+    }
+    let extra = if any_unclaimed { unclaimed.finalize().to_hex().to_string() } else { String::new() };
     let mut runs = vec![];
     for (name, def) in &cfg.checks {
         if !only.is_empty() && !only.contains(name) {
             continue;
         }
-        let key = check_key(name, def, flat);
+        let mut key = check_key(name, def, flat);
+        if !extra.is_empty() {
+            key = blake3::hash(format!("{key}+{extra}").as_bytes()).to_hex().to_string();
+        }
         let stored = lookup(&c.r, &key);
         match stored {
             // A stored failure is always re-run: the cause may have been outside the inputs.
@@ -337,7 +360,12 @@ pub fn cmd_land(c: &Ctx, message: &str, allow_check_change: bool) -> Res<Out> {
         let before = c.get_ws(&c.r.view()?)?.base;
         let (w, _) = c.sync()?;
         if w.base != before || w.base != started_at {
-            brought_in = c.r.first_parents(w.base.clone(), 500)?.iter().take_while(|(id, _)| *id != started_at).count();
+            brought_in = 0;
+            let mut h = w.base.clone();
+            while h != started_at && !h.is_empty() && brought_in < 500 {
+                h = c.r.commit(&h)?.parents.first().cloned().unwrap_or_default();
+                brought_in += 1;
+            }
         }
         if !w.conflicts.is_empty() {
             return Err(Fail {
@@ -463,9 +491,12 @@ pub fn cmd_land(c: &Ctx, message: &str, allow_check_change: bool) -> Res<Out> {
             s += &format!("Mirrored to Git branch stint/{} as {}\n", w.line, short(g));
         }
         if w.name != "home" {
-            clear_workspace_dir(Path::new(&w.path));
+            let kept = clear_workspace_dir(&c.r, Path::new(&w.path), &flat);
             let ff = fast_forward_home(c, &w.line, &tip, &ch)?;
             s += &format!("This workspace is finished and its directory was emptied. Continue from: {}\n", c.r.root.display());
+            if kept > 0 {
+                s += &format!("{kept} file(s) stint does not store (secrets, ignored files) were left in {}\n", w.path);
+            }
             if !ff {
                 s += "The home directory has its own edits, so it was left as it is. Run stint sync there to pick this change up.\n";
             }

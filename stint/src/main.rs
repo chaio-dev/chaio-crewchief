@@ -93,6 +93,7 @@ Understand
   stint tasks                     Every task and attempt, including abandoned ones
   stint find <words>              Search intents and abandon reasons
   stint workspaces                All open workspaces
+  stint restore <workspace>       Recreate a workspace directory that was deleted by hand
 
 Fix mistakes
   stint undo [op]                 Reverse your own last operation (or one from stint ops).
@@ -164,6 +165,7 @@ fn run(cmd: &str, mut args: Vec<String>, cwd: &Path) -> Res<Out> {
             }
             cmd_rewind(&c, &first)
         }
+        "restore" => cmd_restore(&c, &first),
         "sync" => {
             if take_flag(&mut args, "--preview") {
                 cmd_sync_preview(&c)
@@ -189,7 +191,8 @@ fn run(cmd: &str, mut args: Vec<String>, cwd: &Path) -> Res<Out> {
         "ops" => history::cmd_ops(&c, take_opt(&mut args, &["-n"]).and_then(|n| n.parse().ok()).unwrap_or(30)),
         "undo" => {
             let anyone = take_flag(&mut args, "--anyone");
-            history::cmd_undo(&c, &args.first().cloned().unwrap_or_default(), anyone)
+            let allow = take_flag(&mut args, "--allow-check-change");
+            history::cmd_undo(&c, &args.first().cloned().unwrap_or_default(), anyone, allow)
         }
         "cat" => {
             let at = take_opt(&mut args, &["--at"]).unwrap_or_default();
