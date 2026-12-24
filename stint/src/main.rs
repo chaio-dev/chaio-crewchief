@@ -4,6 +4,7 @@ mod gitbridge;
 mod history;
 mod mcp;
 mod merge;
+mod pack;
 mod remote;
 mod store;
 mod tree;
@@ -45,23 +46,29 @@ pub fn take_opt(args: &mut Vec<String>, names: &[&str]) -> Option<String> {
 
 const HELP: &str = "stint: source control built for agent loops
 
-Everything you write is saved automatically. Nothing is staged, nothing is lost,
-and every operation can be undone.
+Your files are saved as a checkpoint every time any stint command runs, so
+there is nothing to stage or commit, and every operation can be undone.
+Set STINT_AGENT (and STINT_HUMAN) so the record shows who did what.
 
 Begin
   stint init                      Start tracking this directory (works beside Git)
   stint start \"<intent>\"          Open an isolated workspace for a piece of work
+                                  (--name <short-name> to choose the directory name)
   stint start --here \"<intent>\"   Do the work in the current directory instead
   stint clone <remote> <dir>      Copy a repository from a remote directory
 
 Work
   stint status                    What changed, what conflicts, which checks hold
   stint diff [path]               The change against the line
+  stint diff --from <checkpoint>  What changed since a checkpoint
+  stint intent \"<intent>\"         Restate what this task is for
   stint save [-m label]           Name the current state (saving itself is automatic)
   stint checkpoints               Every saved state of this workspace
   stint rewind <n|id>             Put the files back to a checkpoint
   stint sync                      Bring in what landed since you started
-  stint resolve [path]            Settle a conflict that has no markers to remove
+  stint sync --preview            Say what a sync would bring in and whether it conflicts
+  stint resolve [path]            Declare a conflict settled (needed only when there are
+                                  no markers to delete, or to overrule the marker test)
   stint fork [name]               Open a second attempt at the same task
   stint abandon -m \"<why>\"        Drop this attempt; the reason is kept for the next one
   stint resume <change>           Reopen an abandoned attempt
@@ -70,17 +77,20 @@ Prove and land
   stint check add <name> --run \"<cmd>\" [--inputs \"glob,glob\"] [--optional]
   stint check list | rm <name>
   stint verify [check...] [--rerun]   Run checks; unchanged inputs reuse their evidence
-  stint land [-m \"<what and why>\"]    Sync, verify, and publish to the line atomically
+  stint land [-m \"<note>\"]          Sync, verify, and publish to the line atomically.
+                                  The intent given to start is the title; -m adds a note.
+                                  A change is known by one id (c...), printed when it lands.
 
 Understand
   stint log                       What landed, why, and what proved it
+  stint show [change]             One landed change: its story and its diff
   stint why <file>[:line]         The change, intent and evidence behind a line of code
   stint tasks                     Every task and attempt, including abandoned ones
   stint find <words>              Search intents and abandon reasons
   stint workspaces                All open workspaces
 
 Fix mistakes
-  stint undo [op]                 Reverse the last operation (or any one from stint ops)
+  stint undo [op]                 Reverse your own last operation (or any one from stint ops)
   stint ops                       The log of everything that has been done
   stint revert <change>           Prepare the reverse of a landed change
 
@@ -88,9 +98,16 @@ Share
   stint push <dir>                Send to a remote (any directory: shared folder, mount)
   stint pull <dir>                Bring in what others landed
 
+Housekeeping
+  stint pack                      Gather stored objects into one file (saves disk space)
+  stint fsck                      Read and verify everything stored
+
 Agents
   stint mcp                       Serve these commands as tools over MCP (stdio)
   --json                          On any command: machine-readable output with next steps
+
+Exit status: 0 done; 1 refused (the message says what to do next);
+2 done, but something needs attention (conflicts to settle, a failed check).
 ";
 
 fn run(cmd: &str, mut args: Vec<String>, cwd: &Path) -> Res<Out> {
@@ -120,7 +137,11 @@ fn run(cmd: &str, mut args: Vec<String>, cwd: &Path) -> Res<Out> {
         "fork" => cmd_fork(&c, &first),
         "resume" => cmd_resume(&c, &first),
         "status" | "st" => cmd_status(&c),
-        "diff" => cmd_diff(&c, &first),
+        "diff" => {
+            let from = take_opt(&mut args, &["--from"]).unwrap_or_default();
+            cmd_diff(&c, &args.first().cloned().unwrap_or_default(), &from)
+        }
+        "intent" => cmd_intent(&c, &if msg.is_empty() { args.join(" ") } else { msg }),
         "save" | "snap" => cmd_save(&c, &if msg.is_empty() { args.join(" ") } else { msg }),
         "checkpoints" => cmd_checkpoints(&c),
         "rewind" => {
@@ -129,7 +150,14 @@ fn run(cmd: &str, mut args: Vec<String>, cwd: &Path) -> Res<Out> {
             }
             cmd_rewind(&c, &first)
         }
-        "sync" => cmd_sync(&c),
+        "sync" => {
+            if take_flag(&mut args, "--preview") {
+                cmd_sync_preview(&c)
+            } else {
+                cmd_sync(&c)
+            }
+        }
+        "show" => history::cmd_show(&c, &first),
         "resolve" => cmd_resolve(&c, &args),
         "abandon" => cmd_abandon(&c, &if msg.is_empty() { args.join(" ") } else { msg }),
         "workspaces" | "ws" => cmd_workspaces(&c),
@@ -149,6 +177,8 @@ fn run(cmd: &str, mut args: Vec<String>, cwd: &Path) -> Res<Out> {
         "find" => history::cmd_find(&c, &args.join(" ")),
         "why" => history::cmd_why(&c, &first),
         "revert" => history::cmd_revert(&c, &first),
+        "pack" => pack::cmd_pack(&c.r),
+        "fsck" | "check-integrity" => pack::cmd_fsck(&c.r),
         "push" => remote::cmd_push(&c, &first),
         "pull" => remote::cmd_pull(&c, &first),
         _ => fail(format!("unknown command: {cmd}"), &["stint help"]),
@@ -184,6 +214,7 @@ fn main() {
             } else {
                 println!("{}", o.text);
             }
+            std::process::exit(o.code);
         }
         Err(f) => {
             if as_json {

@@ -68,6 +68,12 @@ pub fn whoami() -> Author {
         human = env("USER");
     }
     if human.is_empty() {
+        human = env("LOGNAME");
+    }
+    if human.is_empty() {
+        human = std::process::Command::new("id").arg("-un").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    }
+    if human.is_empty() {
         human = "unknown".into();
     }
     Author { human, agent: env("STINT_AGENT"), model: env("STINT_MODEL") }
@@ -216,6 +222,10 @@ pub fn short(h: &str) -> &str {
 pub struct Repo {
     pub root: PathBuf, // directory that contains .stint
     pub dir: PathBuf,  // root/.stint
+    /// Trees already read or written by this process, by tree id.
+    pub trees: std::cell::RefCell<std::collections::HashMap<String, crate::tree::Flat>>,
+    /// Pack indexes, loaded on first use.
+    pub packs: std::cell::RefCell<Option<Vec<crate::pack::Pack>>>,
 }
 
 pub fn hash_of(kind: &str, data: &[u8]) -> String {
@@ -253,7 +263,7 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Res<()> {
 
 impl Repo {
     pub fn at(root: &Path) -> Repo {
-        Repo { root: root.to_path_buf(), dir: root.join(".stint") }
+        Repo { root: root.to_path_buf(), dir: root.join(".stint"), trees: Default::default(), packs: Default::default() }
     }
 
     fn obj_path(&self, hash: &str) -> PathBuf {
@@ -261,13 +271,13 @@ impl Repo {
     }
 
     pub fn has(&self, hash: &str) -> bool {
-        hash.len() > 2 && self.obj_path(hash).exists()
+        hash.len() > 2 && (self.obj_path(hash).exists() || self.packed(hash).is_some())
     }
 
     pub fn put(&self, kind: &str, data: &[u8]) -> Res<String> {
         let hash = hash_of(kind, data);
         let p = self.obj_path(&hash);
-        if p.exists() {
+        if p.exists() || self.packed(&hash).is_some() {
             return Ok(hash);
         }
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
@@ -282,12 +292,15 @@ impl Repo {
         if hash.len() < 3 {
             return fail(format!("bad object id {hash:?}"), &[]);
         }
-        let f = match fs::File::open(self.obj_path(hash)) {
-            Ok(f) => f,
-            Err(_) => return fail(format!("object {} is missing", short(hash)), &[]),
+        let packed: Vec<u8> = match fs::read(self.obj_path(hash)) {
+            Ok(b) => b,
+            Err(_) => match self.packed(hash) {
+                Some(b) => b,
+                None => return fail(format!("object {} is missing", short(hash)), &[]),
+            },
         };
         let mut raw = Vec::new();
-        if ZlibDecoder::new(f).read_to_end(&mut raw).is_err() {
+        if ZlibDecoder::new(&packed[..]).read_to_end(&mut raw).is_err() {
             return fail(format!("object {} is corrupt", short(hash)), &[]);
         }
         let Some(i) = raw.iter().position(|&b| b == 0) else {
@@ -318,8 +331,19 @@ impl Repo {
         self.get_json(hash, "commit")
     }
 
+    /// File content. Large files are stored as a list of chunks, so an edit
+    /// to a big file stores only the chunks that changed.
     pub fn blob(&self, hash: &str) -> Res<Vec<u8>> {
-        Ok(self.get(hash)?.1)
+        let (kind, data) = self.get(hash)?;
+        if kind != "chunked" {
+            return Ok(data);
+        }
+        let list: crate::pack::Chunked = serde_json::from_slice(&data)?;
+        let mut out = Vec::with_capacity(list.size as usize);
+        for c in &list.chunks {
+            out.extend_from_slice(&self.get(c)?.1);
+        }
+        Ok(out)
     }
 
     /// Expands a unique object-id prefix.

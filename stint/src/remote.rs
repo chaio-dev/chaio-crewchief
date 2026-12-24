@@ -13,7 +13,7 @@ use std::path::Path;
 fn remote_repo(path: &Path) -> Repo {
     let inner = path.join(".stint");
     let dir = if inner.join("head").exists() { inner } else { path.to_path_buf() };
-    Repo { root: path.to_path_buf(), dir }
+    Repo { root: path.to_path_buf(), dir, trees: Default::default(), packs: Default::default() }
 }
 
 fn copy_dir_missing(src: &Path, dst: &Path, nested: bool) -> Res<usize> {
@@ -41,7 +41,9 @@ fn copy_dir_missing(src: &Path, dst: &Path, nested: bool) -> Res<usize> {
 /// Copies every object the destination lacks. Objects are immutable and named
 /// by their content, so this is always safe and can be interrupted and re-run.
 fn transfer(from: &Repo, to: &Repo) -> Res<usize> {
-    let n = copy_dir_missing(&from.dir.join("objects"), &to.dir.join("objects"), true)?;
+    let mut n = copy_dir_missing(&from.dir.join("objects"), &to.dir.join("objects"), true)?;
+    n += copy_dir_missing(&from.dir.join("packs"), &to.dir.join("packs"), false)?;
+    *to.packs.borrow_mut() = None;
     copy_dir_missing(&from.dir.join("evidence"), &to.dir.join("evidence"), false)?;
     Ok(n)
 }

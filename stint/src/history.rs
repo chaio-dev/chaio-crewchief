@@ -8,7 +8,6 @@ use crate::work::*;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 fn evidence_summary(r: &Repo, ids: &[String]) -> Vec<Value> {
@@ -33,14 +32,15 @@ fn describe(r: &Repo, v: &View, id: &str, c: &Commit) -> Value {
 
 fn describe_text(d: &Value) -> String {
     let g = |k: &str| d[k].as_str().unwrap_or("").to_string();
-    let mut s = format!("{}  {}  {}\n", g("commit"), g("time"), g("author"));
+    let id = if g("change").is_empty() { g("commit") } else { g("change") };
+    let mut s = format!("{id}  {}  {}\n", g("time"), g("author"));
     let title = if g("intent").is_empty() { g("message") } else { g("intent") };
     s += &format!("  {}\n", title);
     if !g("message").is_empty() && g("message") != title {
         s += &format!("  note: {}\n", g("message").replace('\n', "\n        "));
     }
     if !g("change").is_empty() {
-        s += &format!("  change {}  task {}\n", g("change"), g("task"));
+        s += &format!("  task {}  state {}\n", g("task"), g("commit"));
     }
     let ev: Vec<String> = d["evidence"].as_array().map(|a| a.iter().map(|e| format!("{}={}", e["check"].as_str().unwrap_or(""), e["result"].as_str().unwrap_or(""))).collect()).unwrap_or_default();
     if !ev.is_empty() {
@@ -116,6 +116,9 @@ pub fn cmd_undo(c: &Ctx, target: &str) -> Res<Out> {
     }
     let head = c.r.head_id()?;
     let (tid, top) = if target.is_empty() {
+        // With many agents in one repository, "the last operation" means the
+        // caller's own last operation, never somebody else's.
+        let me = whoami();
         let mut undone = BTreeSet::new();
         let mut id = head.clone();
         let mut found = None;
@@ -123,7 +126,7 @@ pub fn cmd_undo(c: &Ctx, target: &str) -> Res<Out> {
             let op = c.r.op(&id)?;
             if op.kind == "undo" {
                 undone.insert(op.undid.clone());
-            } else if !op.auto && op.kind != "init" && !undone.contains(&id) {
+            } else if !op.auto && op.kind != "init" && !undone.contains(&id) && op.author == me {
                 found = Some((id.clone(), op));
                 break;
             }
@@ -131,7 +134,7 @@ pub fn cmd_undo(c: &Ctx, target: &str) -> Res<Out> {
         }
         match found {
             Some(x) => x,
-            None => return fail("there is nothing left to undo", &["stint ops"]),
+            None => return fail("you have no operation left to undo (undo reverses your own last operation; name one from stint ops to reverse another)", &["stint ops"]),
         }
     } else {
         let id = c.r.resolve(target)?;
@@ -163,7 +166,7 @@ pub fn cmd_undo(c: &Ctx, target: &str) -> Res<Out> {
             (None, Some(w)) => c.create_workspace_dir(w)?,
             (Some(w), None) => {
                 if name != "home" {
-                    let _ = fs::remove_dir_all(&w.path);
+                    clear_workspace_dir(Path::new(&w.path));
                 }
             }
             (Some(a), Some(b)) if a.head != b.head => c.r.materialize(Path::new(&b.path), &c.r.tree_of(&a.head)?, &c.r.tree_of(&b.head)?)?,
@@ -386,6 +389,23 @@ pub fn cmd_why(c: &Ctx, spec: &str) -> Res<Out> {
     out(s, json!({"path": path, "ranges": ranges, "origins": origins}))
 }
 
+/// Shows one landed change: its story and its diff.
+pub fn cmd_show(c: &Ctx, what: &str) -> Res<Out> {
+    let v = c.r.view()?;
+    let line = v.workspaces.get(&c.ws).map(|w| w.line.clone()).unwrap_or_else(|| "main".into());
+    let tip = v.lines.get(&line).cloned().unwrap_or_default();
+    let chain = c.r.first_parents(tip, usize::MAX)?;
+    let found = if what.is_empty() { chain.first() } else { chain.iter().find(|(id, cm)| cm.change == what || (what.len() >= 4 && id.starts_with(what))) };
+    let Some((id, cm)) = found else { return fail(format!("no landed change on line {line} matches {what:?}"), &["stint log"]) };
+    let before = match cm.parents.first() {
+        Some(p) => c.r.tree_of(p)?,
+        None => Flat::new(),
+    };
+    let (text, files) = c.r.render_diff(&before, &c.r.get_tree(&cm.tree)?, "")?;
+    let d = describe(&c.r, &v, id, cm);
+    out(format!("{}\n{text}", describe_text(&d)), json!({"change": d, "files": files, "diff": text}))
+}
+
 /// Opens a workspace holding the reverse of a landed change. Landing that
 /// workspace is the revert; published history is never edited.
 pub fn cmd_revert(c: &Ctx, what: &str) -> Res<Out> {
@@ -437,7 +457,7 @@ pub fn cmd_revert(c: &Ctx, what: &str) -> Res<Out> {
         Ok(true)
     })?;
     c.create_workspace_dir(&made)?;
-    let mut s = format!("Prepared the reverse of {} in workspace {}\n  {}\nRun stint land there to publish the revert; the line's checks apply to it like any change.", short(id), made.name, made.path);
+    let mut s = format!("Prepared the reverse of {} in workspace {}\n  {}\nRun stint land there to publish the revert; the line's checks apply to it like any change.", if cm.change.is_empty() { short(id) } else { &cm.change }, made.name, made.path);
     if !m.conflicts.is_empty() {
         s += "\n";
         s += &conflict_text(&m.conflicts);

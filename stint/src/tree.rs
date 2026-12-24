@@ -44,7 +44,53 @@ impl Repo {
             }
             n.files.insert(parts[parts.len() - 1].to_string(), e.clone());
         }
-        self.put_node(&root)
+        let id = self.put_node(&root)?;
+        self.trees.borrow_mut().insert(id.clone(), flat.clone());
+        Ok(id)
+    }
+
+    fn ents(&self, hash: &str) -> Res<Vec<TreeEnt>> {
+        if hash.is_empty() {
+            return Ok(vec![]);
+        }
+        self.get_json(hash, "tree")
+    }
+
+    /// Lists the files that differ between two stored trees, reading only the
+    /// directories that differ. The cost follows the size of the change, not
+    /// the size of the repository.
+    pub fn diff_trees(&self, a: &str, b: &str) -> Res<Vec<FileChange>> {
+        let mut out = vec![];
+        self.diff_nodes(a, b, "", &mut out)?;
+        out.sort_by(|x, y| x.path.cmp(&y.path));
+        Ok(out)
+    }
+
+    fn diff_nodes(&self, a: &str, b: &str, prefix: &str, out: &mut Vec<FileChange>) -> Res<()> {
+        if a == b {
+            return Ok(());
+        }
+        let (ea, eb) = (self.ents(a)?, self.ents(b)?);
+        let ma: BTreeMap<&str, &TreeEnt> = ea.iter().map(|e| (e.n.as_str(), e)).collect();
+        let mb: BTreeMap<&str, &TreeEnt> = eb.iter().map(|e| (e.n.as_str(), e)).collect();
+        let names: std::collections::BTreeSet<&str> = ma.keys().chain(mb.keys()).copied().collect();
+        for n in names {
+            let (x, y) = (ma.get(n), mb.get(n));
+            let path = format!("{prefix}{n}");
+            let dir = |e: Option<&&TreeEnt>| e.filter(|e| e.m == "d").map(|e| e.h.clone()).unwrap_or_default();
+            let file = |e: Option<&&TreeEnt>| e.filter(|e| e.m != "d").map(|e| (e.m.clone(), e.h.clone()));
+            let (dx, dy) = (dir(x), dir(y));
+            if !dx.is_empty() || !dy.is_empty() {
+                self.diff_nodes(&dx, &dy, &format!("{path}/"), out)?;
+            }
+            match (file(x), file(y)) {
+                (None, Some(_)) => out.push(FileChange { path, status: "added".into() }),
+                (Some(_), None) => out.push(FileChange { path, status: "deleted".into() }),
+                (Some(p), Some(q)) if p != q => out.push(FileChange { path, status: "modified".into() }),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn put_node(&self, n: &Node) -> Res<String> {
@@ -57,10 +103,14 @@ impl Repo {
     }
 
     pub fn get_tree(&self, hash: &str) -> Res<Flat> {
+        if let Some(f) = self.trees.borrow().get(hash) {
+            return Ok(f.clone());
+        }
         let mut flat = Flat::new();
         if !hash.is_empty() {
             self.read_node(hash, "", &mut flat)?;
         }
+        self.trees.borrow_mut().insert(hash.to_string(), flat.clone());
         Ok(flat)
     }
 
@@ -196,6 +246,7 @@ struct Scanner<'a> {
     next: BTreeMap<String, StatEntry>,
     flat: Flat,
     withheld: Vec<String>,
+    dirty: bool,
 }
 
 impl Scanner<'_> {
@@ -237,14 +288,20 @@ impl Scanner<'_> {
             if let Some(c) = self.cache.get(&rel) {
                 // Trust the cached hash only when the file has been quiet for a
                 // while before we hashed it; otherwise a same-instant edit could hide.
-                if c.s == meta.len() && c.t == mt && c.a - mt > 2_000_000_000 && self.repo.has(&c.h) {
+                if c.s == meta.len() && c.t == mt && c.a - mt > 2_000_000_000 {
                     self.flat.insert(rel.clone(), Entry { m: mode.into(), h: c.h.clone() });
                     self.next.insert(rel, c.clone());
                     continue;
                 }
             }
-            let Ok(data) = fs::read(e.path()) else { continue };
-            let h = self.repo.put("blob", &data)?;
+            self.dirty = true;
+            let h = if meta.len() > crate::pack::CHUNK_OVER {
+                let Ok(h) = self.repo.put_chunked(&e.path()) else { continue };
+                h
+            } else {
+                let Ok(data) = fs::read(e.path()) else { continue };
+                self.repo.put("blob", &data)?
+            };
             self.flat.insert(rel.clone(), Entry { m: mode.into(), h: h.clone() });
             self.next.insert(rel, StatEntry { s: meta.len(), t: mt, h, a: nanos(SystemTime::now()) });
         }
@@ -276,10 +333,15 @@ impl Repo {
             next: BTreeMap::new(),
             flat: Flat::new(),
             withheld: vec![],
+            dirty: false,
         };
+        let had = sc.cache.len();
         sc.walk(dir, "")?;
-        if let Ok(b) = serde_json::to_vec(&sc.next) {
-            let _ = write_atomic(&cache_path, &b, 0o644);
+        sc.dirty |= sc.next.len() != had;
+        if sc.dirty {
+            if let Ok(b) = serde_json::to_vec(&sc.next) {
+                let _ = write_atomic(&cache_path, &b, 0o644);
+            }
         }
         Ok((sc.flat, sc.withheld))
     }

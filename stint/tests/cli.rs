@@ -65,7 +65,8 @@ fn work_lands_and_home_follows() {
     let out = ok(&w, &["land"]);
     assert!(out.contains("Landed"), "{out}");
     assert_eq!(read(d.join("a.txt")), "one\nTWO\nthree\nfour\nfive\n");
-    assert!(!w.exists(), "a landed workspace is cleaned up");
+    assert!(!w.join("a.txt").exists(), "a landed workspace is emptied");
+    assert!(bad(&w, &["status"]).contains("finished"));
     assert!(ok(&d, &["log"]).contains("Change two"));
     assert!(bad(&d, &["land", "-m", "x"]).contains("nothing to land"));
 }
@@ -194,7 +195,7 @@ fn undo_reverses_landing_abandoning_and_itself() {
     let w = start(&d, "Second thoughts");
     fs::write(w.join("b.txt"), "draft\n").unwrap();
     ok(&w, &["abandon", "-m", "Not needed"]);
-    assert!(!w.exists());
+    assert!(!w.join("b.txt").exists());
     ok(&d, &["undo"]);
     assert_eq!(read(w.join("b.txt")), "draft\n");
 }

@@ -217,6 +217,7 @@ pub fn cmd_verify(c: &Ctx, only: &[String], rerun: bool) -> Res<Out> {
     let data = json!({"ok": failed.is_empty(), "checks": runs.iter().map(|r| r.json()).collect::<Vec<_>>()});
     if !failed.is_empty() {
         s += "\nFix the failure and run stint verify again. Only checks whose inputs changed will re-run.";
+        return attention(out(s, data));
     }
     out(s, data)
 }
@@ -269,6 +270,7 @@ pub fn cmd_check(c: &Ctx, args: &[String]) -> Res<Out> {
 
 /// Lands the workspace's change on its line: sync, prove, then swap one pointer.
 pub fn cmd_land(c: &Ctx, message: &str, allow_check_change: bool) -> Res<Out> {
+    let pre_base = c.get_ws(&c.r.view()?)?.base;
     let implicit_task = new_id("t");
     let implicit_change = new_id("c");
     // Verify first, without holding anything: most of the time this is the
@@ -288,8 +290,14 @@ pub fn cmd_land(c: &Ctx, message: &str, allow_check_change: bool) -> Res<Out> {
     // moved while waiting, only checks whose inputs changed run again.
     let line = c.get_ws(&c.r.view()?)?.line;
     let _turn = c.r.lock_named(&format!("landing-{}.lock", line.replace('/', "-")))?;
+    let started_at = pre_base;
+    let mut brought_in = 0;
     for _try in 0..8 {
+        let before = c.get_ws(&c.r.view()?)?.base;
         let (w, _) = c.sync()?;
+        if w.base != before || w.base != started_at {
+            brought_in = c.r.first_parents(w.base.clone(), 500)?.iter().take_while(|(id, _)| *id != started_at).count();
+        }
         if !w.conflicts.is_empty() {
             return Err(Fail {
                 error: format!("cannot land yet.\n{}", conflict_text(&w.conflicts)),
@@ -327,10 +335,16 @@ pub fn cmd_land(c: &Ctx, message: &str, allow_check_change: bool) -> Res<Out> {
         for r in &mut runs {
             r.reused = r.reused && !ran_here.contains(&r.id);
         }
-        if let Some(bad) = runs.iter().find(|r| r.required && r.ev.result != "pass") {
-            let o = String::from_utf8_lossy(&c.r.blob(&bad.ev.output)?).to_string();
+        let failed: Vec<&CheckRun> = runs.iter().filter(|r| r.required && r.ev.result != "pass").collect();
+        if !failed.is_empty() {
+            let mut detail = String::new();
+            for bad in &failed {
+                let o = String::from_utf8_lossy(&c.r.blob(&bad.ev.output)?).to_string();
+                detail += &format!("\n--- check {:?} failed (exit {}) ---\n{}", bad.name, bad.ev.exit, tail(&o, 3000));
+            }
+            let names: Vec<String> = failed.iter().map(|r| format!("{:?}", r.name)).collect();
             return Err(Fail {
-                error: format!("not landed: check {:?} failed (exit {}).\n--- output ---\n{}", bad.name, bad.ev.exit, tail(&o, 3000)),
+                error: format!("not landed: check {} failed.{detail}", names.join(", ")),
                 next: vec!["fix the failure".into(), "stint verify".into(), "stint land".into()],
             });
         }
@@ -395,7 +409,10 @@ pub fn cmd_land(c: &Ctx, message: &str, allow_check_change: bool) -> Res<Out> {
         if !landed {
             continue; // the line moved while we were verifying; sync and try again
         }
-        let mut s = format!("Landed {change_id} on line {}: {final_intent}\n", w.line);
+        let mut s = format!("Landed change {change_id} on line {}: {final_intent}\n", w.line);
+        if brought_in > 0 {
+            s += &format!("  Brought in {brought_in} change(s) that landed on the line while you worked, then verified the combined result.\n");
+        }
         for r in &runs {
             s += &r.line();
             s += "\n";
@@ -405,9 +422,9 @@ pub fn cmd_land(c: &Ctx, message: &str, allow_check_change: bool) -> Res<Out> {
             s += &format!("Mirrored to Git branch stint/{} as {}\n", w.line, short(g));
         }
         if w.name != "home" {
-            let _ = fs::remove_dir_all(&w.path);
+            clear_workspace_dir(Path::new(&w.path));
             let ff = fast_forward_home(c, &w.line, &tip, &ch)?;
-            s += &format!("The workspace directory was removed. Continue from: {}\n", c.r.root.display());
+            s += &format!("This workspace is finished and its directory was emptied. Continue from: {}\n", c.r.root.display());
             if !ff {
                 s += "The home directory has its own edits, so it was left as it is. Run stint sync there to pick this change up.\n";
             }

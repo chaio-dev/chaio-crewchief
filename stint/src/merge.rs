@@ -115,7 +115,7 @@ pub fn merge3(base: &str, ours: &str, theirs: &str, ours_label: &str, theirs_lab
                 }
                 s
             };
-            out.push_str(&format!("<<<<<<< {ours_label}\n{}=======\n{}>>>>>>> {theirs_label}\n", block(ac), block(bc)));
+            out.push_str(&format!("<<<<<<< {ours_label}\n{}||||||| common ancestor\n{}=======\n{}>>>>>>> {theirs_label}\n", block(ac), block(oc), block(bc)));
         }
     };
     loop {
@@ -283,19 +283,37 @@ pub fn unified_diff(path: &str, a: &str, b: &str) -> String {
         }
     }
     let mut out = format!("--- {path}\n+++ {path}\n");
-    let mut gap = true;
-    for (i, r) in rows.iter().enumerate() {
+    // Line numbers of each row on both sides, so hunks say where they are.
+    let (mut la, mut lb) = (1usize, 1usize);
+    let mut at = Vec::with_capacity(rows.len());
+    for r in &rows {
+        at.push((la, lb));
+        if r.0 != '+' {
+            la += 1;
+        }
+        if r.0 != '-' {
+            lb += 1;
+        }
+    }
+    let mut i = 0;
+    while i < rows.len() {
         if !keep[i] {
-            gap = true;
+            i += 1;
             continue;
         }
-        if gap {
-            out.push_str("@@\n");
-            gap = false;
+        let mut j = i;
+        while j < rows.len() && keep[j] {
+            j += 1;
         }
-        out.push(r.0);
-        out.push_str(r.1.trim_end_matches('\n'));
-        out.push('\n');
+        let na = rows[i..j].iter().filter(|r| r.0 != '+').count();
+        let nb = rows[i..j].iter().filter(|r| r.0 != '-').count();
+        out.push_str(&format!("@@ -{},{na} +{},{nb} @@\n", at[i].0, at[i].1));
+        for r in &rows[i..j] {
+            out.push(r.0);
+            out.push_str(r.1.trim_end_matches('\n'));
+            out.push('\n');
+        }
+        i = j;
     }
     out
 }
@@ -315,7 +333,7 @@ mod tests {
     fn marks_edits_to_the_same_line() {
         let (m, n) = merge3("a\nb\nc\n", "a\nX\nc\n", "a\nY\nc\n", "o", "t");
         assert_eq!(n, 1);
-        assert_eq!(m, "a\n<<<<<<< o\nX\n=======\nY\n>>>>>>> t\nc\n");
+        assert_eq!(m, "a\n<<<<<<< o\nX\n||||||| common ancestor\nb\n=======\nY\n>>>>>>> t\nc\n");
     }
 
     #[test]

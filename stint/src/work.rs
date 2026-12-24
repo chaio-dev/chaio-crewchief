@@ -12,10 +12,20 @@ use std::process::Command;
 pub struct Out {
     pub text: String,
     pub data: Value,
+    /// Exit status: 0 done, 2 done but something needs attention (conflicts
+    /// to settle, a check that failed). Refusals are errors and exit 1.
+    pub code: i32,
 }
 
 pub fn out(text: impl Into<String>, data: Value) -> Res<Out> {
-    Ok(Out { text: text.into().trim_end().to_string(), data })
+    Ok(Out { text: text.into().trim_end().to_string(), data, code: 0 })
+}
+
+pub fn attention(o: Res<Out>) -> Res<Out> {
+    o.map(|mut o| {
+        o.code = 2;
+        o
+    })
 }
 
 pub struct Ctx {
@@ -41,17 +51,16 @@ pub fn git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
 
 pub fn slug(s: &str) -> String {
     let mut out = String::new();
-    for c in s.to_lowercase().chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-        } else if !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
-        }
-        if out.len() >= 28 {
+    // Whole words only, so names are never cut mid-word.
+    for word in s.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
+        if !out.is_empty() && out.len() + 1 + word.len() > 28 {
             break;
         }
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(&word[..word.len().min(28)]);
     }
-    let out = out.trim_matches('-').to_string();
     if out.is_empty() {
         "work".into()
     } else {
@@ -118,6 +127,9 @@ pub fn cmd_init(dir: &Path) -> Res<Out> {
     op.author = whoami();
     let id = r.put_json("op", &op)?;
     write_atomic(&r.dir.join("head"), format!("{id}\n").as_bytes(), 0o644)?;
+    if flat.len() > 2000 {
+        r.pack_loose()?;
+    }
     let mut text = format!("Created a stint repository in {}\n{} file(s) on line main.", dir.display(), flat.len());
     if dir.join(".git").exists() {
         text += "\nGit is here too: landed changes are mirrored to the Git branch stint/main.";
@@ -133,7 +145,7 @@ impl Ctx {
         match v.workspaces.get(&self.ws) {
             Some(w) => Ok(w.clone()),
             None => fail(
-                format!("workspace {:?} no longer exists (it was landed or abandoned)", self.ws),
+                format!("workspace {:?} is finished (it was landed or abandoned), so there is nothing to do in this directory", self.ws),
                 &[&format!("cd {}", self.r.root.display()), "stint workspaces", "stint undo"],
             ),
         }
@@ -349,9 +361,8 @@ pub fn cmd_resume(c: &Ctx, change: &str) -> Res<Out> {
 pub fn cmd_status(c: &Ctx) -> Res<Out> {
     let (w, withheld) = c.snapshot("", true)?;
     let v = c.r.view()?;
-    let base = c.r.tree_of(&w.base)?;
+    let changes = c.r.diff_trees(&c.r.commit(&w.base)?.tree, &c.r.commit(&w.head)?.tree)?;
     let head = c.r.tree_of(&w.head)?;
-    let changes = diff_flat(&base, &head);
     let behind = v.lines.get(&w.line) != Some(&w.base);
     let mut s = format!("Workspace {} on line {}\n", w.name, w.line);
     let intent = v.tasks.get(&w.task).map(|t| t.intent.clone()).unwrap_or_default();
@@ -360,8 +371,42 @@ pub fn cmd_status(c: &Ctx) -> Res<Out> {
     } else {
         s += &format!("Task {}: {intent}\n", w.task);
     }
+    let mut incoming = vec![];
+    let mut overlap: Vec<String> = vec![];
     if behind {
-        s += "The line has moved since this workspace last synced. Run: stint sync\n";
+        let tip = v.lines.get(&w.line).cloned().unwrap_or_default();
+        s += "The line has moved since this workspace last synced:\n";
+        for (id, cm) in c.r.first_parents(tip.clone(), 200)? {
+            if id == w.base || cm.kind == "root" {
+                break;
+            }
+            s += &format!("  incoming  {}  {}  ({})\n", if cm.change.is_empty() { short(&id) } else { &cm.change }, if cm.intent.is_empty() { &cm.message } else { &cm.intent }, cm.author);
+            incoming.push(json!({"change": cm.change, "intent": cm.intent, "author": cm.author.to_string()}));
+        }
+        let theirs: std::collections::BTreeSet<String> = c.r.diff_trees(&c.r.commit(&w.base)?.tree, &c.r.commit(&tip)?.tree)?.into_iter().map(|f| f.path).collect();
+        overlap = changes.iter().filter(|f| theirs.contains(&f.path)).map(|f| f.path.clone()).collect();
+        if overlap.is_empty() {
+            s += "  None of it touches the files you changed. Run: stint sync\n";
+        } else {
+            s += &format!("  It touches files you changed too: {}\n  See what would happen first with: stint sync --preview\n", overlap.join(", "));
+        }
+    } else {
+        s += &format!("Up to date with line {}.\n", w.line);
+    }
+    // Early warning: other open workspaces changing the same files.
+    let mut also = vec![];
+    for (name, other) in &v.workspaces {
+        if *name == w.name || changes.is_empty() {
+            continue;
+        }
+        let (Ok(ob), Ok(oh)) = (c.r.commit(&other.base), c.r.commit(&other.head)) else { continue };
+        let theirs: std::collections::BTreeSet<String> = c.r.diff_trees(&ob.tree, &oh.tree)?.into_iter().map(|f| f.path).collect();
+        let shared: Vec<String> = changes.iter().filter(|f| theirs.contains(&f.path)).map(|f| f.path.clone()).collect();
+        if !shared.is_empty() {
+            let what = v.tasks.get(&other.task).map(|t| t.intent.clone()).unwrap_or_default();
+            also.push(json!({"workspace": name, "intent": what, "files": shared}));
+            s += &format!("Heads up: workspace {name} ({what}) is also changing {}\n", shared.join(", "));
+        }
     }
     if changes.is_empty() {
         s += "No changes.\n";
@@ -385,13 +430,42 @@ pub fn cmd_status(c: &Ctx) -> Res<Out> {
     out(
         s,
         json!({"workspace": w.name, "path": w.path, "line": w.line, "task": w.task, "intent": intent, "change": w.change,
-               "behind": behind, "changes": changes, "conflicts": w.conflicts, "checks": checks_json, "withheld": withheld}),
+               "behind": behind, "incoming": incoming, "incoming_overlap": overlap, "also_changing": also, "changes": changes, "conflicts": w.conflicts, "checks": checks_json, "withheld": withheld}),
     )
 }
 
-pub fn cmd_diff(c: &Ctx, only: &str) -> Res<Out> {
+/// Changes the stated intent of the task this workspace is working on.
+pub fn cmd_intent(c: &Ctx, intent: &str) -> Res<Out> {
+    let w = c.get_ws(&c.r.view()?)?;
+    if w.task.is_empty() || intent.trim().is_empty() {
+        return fail("give the new intent, from inside a workspace that has a task", &["stint intent \"<what this work is for>\""]);
+    }
+    c.r.update(Op::new("intent", format!("Restate task {}: {intent}", w.task)).ws(&w.name), |v| {
+        match v.tasks.get_mut(&w.task) {
+            Some(t) => t.intent = intent.to_string(),
+            None => return fail("the task disappeared", &[]),
+        }
+        Ok(true)
+    })?;
+    out(format!("Task {} is now: {intent}", w.task), json!({"task": w.task, "intent": intent}))
+}
+
+pub fn cmd_diff(c: &Ctx, only: &str, from: &str) -> Res<Out> {
     let (w, _) = c.snapshot("", true)?;
-    let (text, files) = c.r.render_diff(&c.r.tree_of(&w.base)?, &c.r.tree_of(&w.head)?, only)?;
+    let from_tree = if from.is_empty() {
+        c.r.tree_of(&w.base)?
+    } else {
+        let cps = checkpoints(c, &w, usize::MAX)?;
+        let hit = match from.parse::<usize>() {
+            Ok(n) if n < cps.len() && from.len() < 6 => Some(cps[n].full.clone()),
+            _ => cps.iter().find(|cp| cp.full.starts_with(from) && from.len() >= 4).map(|cp| cp.full.clone()),
+        };
+        match hit {
+            Some(h) => c.r.tree_of(&h)?,
+            None => return fail(format!("no checkpoint in this workspace matches {from:?}"), &["stint checkpoints"]),
+        }
+    };
+    let (text, files) = c.r.render_diff(&from_tree, &c.r.tree_of(&w.head)?, only)?;
     let shown = if text.is_empty() { "No changes.".to_string() } else { text.clone() };
     out(shown, json!({"files": files, "diff": text}))
 }
@@ -413,6 +487,7 @@ struct Checkpoint {
 fn checkpoints(c: &Ctx, w: &Workspace, limit: usize) -> Res<Vec<Checkpoint>> {
     let mut list = vec![];
     let mut h = w.head.clone();
+    let base_tree = c.r.commit(&w.base)?.tree;
     while list.len() < limit && !h.is_empty() {
         let cm = c.r.commit(&h)?;
         if cm.kind != "snapshot" {
@@ -420,8 +495,9 @@ fn checkpoints(c: &Ctx, w: &Workspace, limit: usize) -> Res<Vec<Checkpoint>> {
             break;
         }
         let parent = cm.parents.first().cloned().unwrap_or_default();
-        let changed = diff_flat(&c.r.tree_of(&parent)?, &c.r.get_tree(&cm.tree)?).len();
-        list.push(Checkpoint { full: h, time: cm.time, label: cm.message, changed });
+        let changed = c.r.diff_trees(&base_tree, &cm.tree)?.len();
+        let label = if cm.message.is_empty() { "(automatic)".to_string() } else { cm.message };
+        list.push(Checkpoint { full: h, time: cm.time, label, changed });
         h = parent;
     }
     Ok(list)
@@ -433,10 +509,10 @@ pub fn cmd_checkpoints(c: &Ctx) -> Res<Out> {
     let mut s = String::new();
     let mut data = vec![];
     for (i, cp) in cps.iter().enumerate() {
-        s += &format!("{i:<3} {}  {}  {} file(s)  {}\n", short(&cp.full), cp.time, cp.changed, cp.label);
+        s += &format!("{i:<3} {}  {}  {} file(s) differ from the line  {}\n", short(&cp.full), cp.time, cp.changed, cp.label);
         data.push(json!({"n": i, "id": short(&cp.full), "time": cp.time, "files_changed": cp.changed, "label": cp.label}));
     }
-    s += "Go back with: stint rewind <number or id>";
+    s += "Go back with: stint rewind <id>   (numbers work too, but they shift with every save)\nCompare with now: stint diff --from <id>";
     out(s, json!({"checkpoints": data}))
 }
 
@@ -528,20 +604,65 @@ impl Ctx {
     }
 }
 
+/// Empties a finished workspace directory but leaves the directory itself, so
+/// a shell or agent still standing in it is not left in a deleted directory.
+pub fn clear_workspace_dir(path: &Path) {
+    let Ok(rd) = fs::read_dir(path) else { return };
+    for e in rd.flatten() {
+        if e.file_name() == ".stint-ws" {
+            continue;
+        }
+        let p = e.path();
+        if fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
+            let _ = fs::remove_dir_all(&p);
+        } else {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 pub fn conflict_text(conflicts: &[String]) -> String {
-    let mut s = format!("{} conflict(s) were saved, not lost. Edit the files to settle them, then carry on:\n", conflicts.len());
+    let mut s = format!("{} conflict(s) were saved, not lost:\n", conflicts.len());
     for cf in conflicts {
         s += &format!("  {cf}\n");
     }
+    s += "Each marked region shows your side, the common ancestor, and the line's side.\nEdit the file and delete the marker lines; stint sees a conflict as settled once its markers are gone.\nYou can keep working, saving and running checks in the meantime.\n";
     s
+}
+
+/// Reports what a sync would do, changing nothing.
+pub fn cmd_sync_preview(c: &Ctx) -> Res<Out> {
+    let (w, _) = c.snapshot("", true)?;
+    let v = c.r.view()?;
+    let tip = v.lines.get(&w.line).cloned().unwrap_or_default();
+    if tip == w.base {
+        return out(format!("Already up to date with line {}.", w.line), json!({"moved": false, "conflicts": [], "incoming_files": []}));
+    }
+    let (base, theirs) = (c.r.tree_of(&w.base)?, c.r.tree_of(&tip)?);
+    let m = c.r.merge_trees(&base, &c.r.tree_of(&w.head)?, &theirs, "this workspace", &format!("line {}", w.line))?;
+    let files = diff_flat(&base, &theirs);
+    let mut s = format!("A sync would bring in {} file change(s) from line {}:\n", files.len(), w.line);
+    for f in &files {
+        s += &format!("  {:<9} {}\n", f.status, f.path);
+    }
+    if m.conflicts.is_empty() {
+        s += "It would merge cleanly.";
+    } else {
+        s += &format!("It would leave {} conflict(s) to settle:\n", m.conflicts.len());
+        for cf in &m.conflicts {
+            s += &format!("  {cf}\n");
+        }
+    }
+    s += "\nNothing was changed.";
+    out(s, json!({"moved": true, "conflicts": m.conflicts, "incoming_files": files}))
 }
 
 pub fn cmd_sync(c: &Ctx) -> Res<Out> {
     let (w, moved) = c.sync()?;
     let mut text = if moved { format!("Synced {} onto the latest line {}.", w.name, w.line) } else { format!("Already up to date with line {}.", w.line) };
     if !w.conflicts.is_empty() {
-        text += "\n";
-        text += &conflict_text(&w.conflicts);
+        text = format!("Brought in the latest line {}, with conflicts.\n{}", w.line, conflict_text(&w.conflicts));
+        return attention(out(text, json!({"workspace": w.name, "moved": moved, "conflicts": w.conflicts})));
     }
     out(text, json!({"workspace": w.name, "moved": moved, "conflicts": w.conflicts}))
 }
@@ -554,7 +675,7 @@ pub fn cmd_resolve(c: &Ctx, paths: &[String]) -> Res<Out> {
     for cf in &w.conflicts {
         let p = conflict_path(cf);
         let hit = paths.is_empty() || paths.iter().any(|q| q == p);
-        if hit && cf.contains("marked in the file") {
+        if hit && paths.is_empty() && cf.contains("marked in the file") {
             return fail(format!("{p} still contains conflict markers; edit the file to settle it"), &["stint status"]);
         }
         if !hit {
@@ -604,8 +725,16 @@ pub fn cmd_abandon(c: &Ctx, reason: &str) -> Res<Out> {
         // The home directory is the person's own; roll its files back to the line.
         c.r.materialize(Path::new(&w.path), &c.r.tree_of(&w.head)?, &c.r.tree_of(&w.base)?)?;
     } else {
-        let _ = fs::remove_dir_all(&w.path);
-        text += &format!("\nThe workspace directory was removed. Continue from: {}", c.r.root.display());
+        clear_workspace_dir(Path::new(&w.path));
+        let v = c.r.view()?;
+        let siblings: Vec<&Workspace> = v.workspaces.values().filter(|o| o.task == w.task).collect();
+        text += "\nThe workspace directory was emptied.";
+        for o in &siblings {
+            text += &format!("\nAnother attempt at this task is open in workspace {}: {}", o.name, o.path);
+        }
+        if siblings.is_empty() {
+            text += &format!(" Continue from: {}", c.r.root.display());
+        }
     }
     out(text, json!({"change": w.change, "task": w.task, "reason": reason}))
 }
