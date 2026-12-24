@@ -1,0 +1,369 @@
+//! Trees: reading a working directory into content-addressed objects and
+//! writing a tree back out.
+
+use crate::store::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// One file in a tree. Mode is "f" (file), "x" (executable) or "l" (symlink).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub m: String,
+    pub h: String,
+}
+
+/// A whole tree in memory: slash-separated path to entry.
+pub type Flat = BTreeMap<String, Entry>;
+
+#[derive(Serialize, Deserialize)]
+struct TreeEnt {
+    n: String,
+    m: String, // "d" marks a subtree
+    h: String,
+}
+
+#[derive(Default)]
+struct Node {
+    files: BTreeMap<String, Entry>,
+    dirs: BTreeMap<String, Node>,
+}
+
+impl Repo {
+    /// Stores a flat tree as nested directory objects, so unchanged
+    /// directories are shared between states.
+    pub fn put_tree(&self, flat: &Flat) -> Res<String> {
+        let mut root = Node::default();
+        for (p, e) in flat {
+            let mut n = &mut root;
+            let parts: Vec<&str> = p.split('/').collect();
+            for d in &parts[..parts.len() - 1] {
+                n = n.dirs.entry(d.to_string()).or_default();
+            }
+            n.files.insert(parts[parts.len() - 1].to_string(), e.clone());
+        }
+        self.put_node(&root)
+    }
+
+    fn put_node(&self, n: &Node) -> Res<String> {
+        let mut ents: Vec<TreeEnt> = n.files.iter().map(|(k, e)| TreeEnt { n: k.clone(), m: e.m.clone(), h: e.h.clone() }).collect();
+        for (k, d) in &n.dirs {
+            ents.push(TreeEnt { n: k.clone(), m: "d".into(), h: self.put_node(d)? });
+        }
+        ents.sort_by(|a, b| a.n.cmp(&b.n));
+        self.put_json("tree", &ents)
+    }
+
+    pub fn get_tree(&self, hash: &str) -> Res<Flat> {
+        let mut flat = Flat::new();
+        if !hash.is_empty() {
+            self.read_node(hash, "", &mut flat)?;
+        }
+        Ok(flat)
+    }
+
+    fn read_node(&self, hash: &str, prefix: &str, flat: &mut Flat) -> Res<()> {
+        let ents: Vec<TreeEnt> = self.get_json(hash, "tree")?;
+        for e in ents {
+            if e.m == "d" {
+                self.read_node(&e.h, &format!("{prefix}{}/", e.n), flat)?;
+            } else {
+                flat.insert(format!("{prefix}{}", e.n), Entry { m: e.m, h: e.h });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tree_of(&self, commit: &str) -> Res<Flat> {
+        if commit.is_empty() {
+            return Ok(Flat::new());
+        }
+        self.get_tree(&self.commit(commit)?.tree)
+    }
+}
+
+// ---- glob matching (gitignore-style) ----
+
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    if p.is_empty() {
+        return s.is_empty();
+    }
+    if p.starts_with(b"**/") {
+        if glob(&p[3..], s) {
+            return true;
+        }
+        return (0..s.len()).any(|i| s[i] == b'/' && glob(&p[3..], &s[i + 1..]));
+    }
+    if p.starts_with(b"**") {
+        return (0..=s.len()).any(|i| glob(&p[2..], &s[i..]));
+    }
+    match p[0] {
+        b'*' => {
+            let mut i = 0;
+            loop {
+                if glob(&p[1..], &s[i..]) {
+                    return true;
+                }
+                if i >= s.len() || s[i] == b'/' {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        b'?' => !s.is_empty() && s[0] != b'/' && glob(&p[1..], &s[1..]),
+        c => !s.is_empty() && s[0] == c && glob(&p[1..], &s[1..]),
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Matcher {
+    pats: Vec<(String, bool)>, // pattern, anchored
+}
+
+impl Matcher {
+    pub fn new<S: AsRef<str>>(lines: &[S]) -> Matcher {
+        let mut pats = vec![];
+        for l in lines {
+            let l = l.as_ref().trim();
+            if l.is_empty() || l.starts_with('#') || l.starts_with('!') {
+                continue;
+            }
+            let body = l.trim_end_matches('/');
+            let anchored = body.contains('/');
+            pats.push((body.trim_start_matches('/').to_string(), anchored));
+        }
+        Matcher { pats }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pats.is_empty()
+    }
+
+    /// True if the path, or any directory above it, matches a pattern.
+    pub fn matches(&self, rel: &str) -> bool {
+        let mut ends: Vec<usize> = rel.match_indices('/').map(|(i, _)| i).collect();
+        ends.push(rel.len());
+        for (pat, anchored) in &self.pats {
+            for &e in &ends {
+                let cand = &rel[..e];
+                let subject = if *anchored { cand } else { cand.rsplit('/').next().unwrap_or(cand) };
+                if glob(pat.as_bytes(), subject.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Files that look like credentials are never captured, in any workspace.
+pub fn secret_matcher() -> Matcher {
+    Matcher::new(&[".env", ".env.*", "*.pem", "*.key", "id_rsa", "id_ed25519", "*.p12", ".netrc", "credentials.json"])
+}
+
+fn load_ignore(dir: &Path) -> Matcher {
+    // Tool droppings that are never source, ignored even with no ignore file.
+    let mut lines: Vec<String> = ["__pycache__", "*.pyc", "node_modules", ".DS_Store"].iter().map(|s| s.to_string()).collect();
+    for name in [".gitignore", ".stintignore"] {
+        if let Ok(s) = fs::read_to_string(dir.join(name)) {
+            lines.extend(s.lines().map(|l| l.to_string()));
+        }
+    }
+    Matcher::new(&lines)
+}
+
+// ---- scanning a working directory ----
+
+#[derive(Serialize, Deserialize, Clone)]
+struct StatEntry {
+    s: u64,
+    t: i128,
+    h: String,
+    a: i128, // when the hash was taken
+}
+
+fn nanos(t: SystemTime) -> i128 {
+    t.duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
+}
+
+struct Scanner<'a> {
+    repo: &'a Repo,
+    ignore: Matcher,
+    secrets: Matcher,
+    cache: BTreeMap<String, StatEntry>,
+    next: BTreeMap<String, StatEntry>,
+    flat: Flat,
+    withheld: Vec<String>,
+}
+
+impl Scanner<'_> {
+    fn walk(&mut self, dir: &Path, prefix: &str) -> Res<()> {
+        let mut names: Vec<_> = match fs::read_dir(dir) {
+            Ok(rd) => rd.flatten().collect(),
+            Err(_) => return Ok(()), // vanished while we were walking
+        };
+        names.sort_by_key(|e| e.file_name());
+        for e in names {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == ".stint" || name == ".git" || name == ".stint-ws" {
+                continue;
+            }
+            let rel = format!("{prefix}{name}");
+            if self.ignore.matches(&rel) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(e.path()) else { continue };
+            if meta.is_dir() {
+                self.walk(&e.path(), &format!("{rel}/"))?;
+                continue;
+            }
+            if self.secrets.matches(&rel) {
+                self.withheld.push(rel);
+                continue;
+            }
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(e.path())?;
+                let h = self.repo.put("blob", target.to_string_lossy().as_bytes())?;
+                self.flat.insert(rel, Entry { m: "l".into(), h });
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let mode = if is_exec(&meta) { "x" } else { "f" };
+            let mt = meta.modified().map(nanos).unwrap_or(0);
+            if let Some(c) = self.cache.get(&rel) {
+                // Trust the cached hash only when the file has been quiet for a
+                // while before we hashed it; otherwise a same-instant edit could hide.
+                if c.s == meta.len() && c.t == mt && c.a - mt > 2_000_000_000 && self.repo.has(&c.h) {
+                    self.flat.insert(rel.clone(), Entry { m: mode.into(), h: c.h.clone() });
+                    self.next.insert(rel, c.clone());
+                    continue;
+                }
+            }
+            let Ok(data) = fs::read(e.path()) else { continue };
+            let h = self.repo.put("blob", &data)?;
+            self.flat.insert(rel.clone(), Entry { m: mode.into(), h: h.clone() });
+            self.next.insert(rel, StatEntry { s: meta.len(), t: mt, h, a: nanos(SystemTime::now()) });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn is_exec(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+#[cfg(not(unix))]
+fn is_exec(_: &fs::Metadata) -> bool {
+    false
+}
+
+impl Repo {
+    /// Reads a working directory into a flat tree, storing new file content as
+    /// blobs. Returns the tree and the paths withheld as probable secrets.
+    pub fn scan(&self, dir: &Path, cache_name: &str) -> Res<(Flat, Vec<String>)> {
+        let cache_path = self.dir.join("cache").join(format!("{cache_name}.json"));
+        let cache = fs::read(&cache_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut sc = Scanner {
+            repo: self,
+            ignore: load_ignore(dir),
+            secrets: secret_matcher(),
+            cache,
+            next: BTreeMap::new(),
+            flat: Flat::new(),
+            withheld: vec![],
+        };
+        sc.walk(dir, "")?;
+        if let Ok(b) = serde_json::to_vec(&sc.next) {
+            let _ = write_atomic(&cache_path, &b, 0o644);
+        }
+        Ok((sc.flat, sc.withheld))
+    }
+
+    /// Changes `dir` from tree `from` to tree `to`, touching only paths that
+    /// differ. Files stint does not track are left alone.
+    pub fn materialize(&self, dir: &Path, from: &Flat, to: &Flat) -> Res<()> {
+        for p in from.keys() {
+            if !to.contains_key(p) {
+                let full = dir.join(p);
+                let _ = fs::remove_file(&full);
+                let mut d = full.parent();
+                while let Some(x) = d {
+                    if x == dir || fs::remove_dir(x).is_err() {
+                        break;
+                    }
+                    d = x.parent();
+                }
+            }
+        }
+        for (p, e) in to {
+            let full = dir.join(p);
+            if from.get(p) == Some(e) && fs::symlink_metadata(&full).is_ok() {
+                continue;
+            }
+            let data = self.blob(&e.h)?;
+            if let Some(parent) = full.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    // A file sits where a directory is needed.
+                    let mut x = parent;
+                    while x != dir {
+                        if fs::symlink_metadata(x).map(|m| !m.is_dir()).unwrap_or(false) {
+                            let _ = fs::remove_file(x);
+                        }
+                        match x.parent() {
+                            Some(up) => x = up,
+                            None => break,
+                        }
+                    }
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            if fs::symlink_metadata(&full).map(|m| m.is_dir()).unwrap_or(false) {
+                fs::remove_dir_all(&full)?;
+            }
+            if e.m == "l" {
+                let _ = fs::remove_file(&full);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(String::from_utf8_lossy(&data).to_string(), &full)?;
+                continue;
+            }
+            let _ = fs::remove_file(&full);
+            write_atomic(&full, &data, if e.m == "x" { 0o755 } else { 0o644 })?;
+        }
+        Ok(())
+    }
+}
+
+// ---- comparing trees ----
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileChange {
+    pub path: String,
+    pub status: String, // added | modified | deleted
+}
+
+pub fn diff_flat(a: &Flat, b: &Flat) -> Vec<FileChange> {
+    let mut out = vec![];
+    for (p, e) in b {
+        match a.get(p) {
+            None => out.push(FileChange { path: p.clone(), status: "added".into() }),
+            Some(old) if old != e => out.push(FileChange { path: p.clone(), status: "modified".into() }),
+            _ => {}
+        }
+    }
+    for p in a.keys() {
+        if !b.contains_key(p) {
+            out.push(FileChange { path: p.clone(), status: "deleted".into() });
+        }
+    }
+    out.sort_by(|x, y| x.path.cmp(&y.path));
+    out
+}
+
+pub fn is_binary(b: &[u8]) -> bool {
+    b[..b.len().min(8000)].contains(&0)
+}
