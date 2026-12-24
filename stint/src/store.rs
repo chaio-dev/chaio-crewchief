@@ -95,6 +95,7 @@ pub struct Commit {
     pub time: String,
     pub evidence: Vec<String>,
     pub attempt: String, // checkpoint chain that produced a landed change
+    pub base: String,    // for a checkpoint: the line state it was taken against
     pub reverts: String,
     pub conflicts: Vec<String>,
     pub git: String,
@@ -144,6 +145,17 @@ pub struct View {
     pub lines: BTreeMap<String, String>,
     pub workspaces: BTreeMap<String, Workspace>,
     pub tasks: BTreeMap<String, Task>,
+}
+
+/// A view as stored: tasks are split into pieces (see `Repo::put_view`).
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct StoredView {
+    lines: BTreeMap<String, String>,
+    workspaces: BTreeMap<String, Workspace>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    tasks: BTreeMap<String, Task>,
+    task_pieces: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -224,6 +236,9 @@ pub struct Repo {
     pub dir: PathBuf,  // root/.stint
     /// Trees already read or written by this process, by tree id.
     pub trees: std::cell::RefCell<std::collections::HashMap<String, crate::tree::Flat>>,
+    /// Ids of view pieces this process has read or written, so an unchanged
+    /// piece is never written twice.
+    pub known: std::cell::RefCell<std::collections::HashSet<String>>,
     /// Pack indexes, loaded on first use.
     pub packs: std::cell::RefCell<Option<Vec<crate::pack::Pack>>>,
 }
@@ -263,7 +278,7 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Res<()> {
 
 impl Repo {
     pub fn at(root: &Path) -> Repo {
-        Repo { root: root.to_path_buf(), dir: root.join(".stint"), trees: Default::default(), packs: Default::default() }
+        Repo { root: root.to_path_buf(), dir: root.join(".stint"), trees: Default::default(), packs: Default::default(), known: Default::default() }
     }
 
     fn obj_path(&self, hash: &str) -> PathBuf {
@@ -392,7 +407,52 @@ impl Repo {
     }
 
     pub fn view_of(&self, op: &Op) -> Res<View> {
-        self.get_json(&op.view, "view")
+        self.get_view(&op.view)
+    }
+
+    /// Reads a view. Tasks are kept in a small tree of pieces keyed by a hash
+    /// of the task id, so recording an operation stores only the pieces that
+    /// changed instead of the whole task list.
+    pub fn get_view(&self, hash: &str) -> Res<View> {
+        let sv: StoredView = self.get_json(hash, "view")?;
+        let mut v = View { lines: sv.lines, workspaces: sv.workspaces, tasks: sv.tasks };
+        for mid_id in sv.task_pieces.values() {
+            let mid: BTreeMap<String, String> = self.get_json(mid_id, "taskmap")?;
+            self.known.borrow_mut().insert(mid_id.clone());
+            for leaf_id in mid.values() {
+                let leaf: BTreeMap<String, Task> = self.get_json(leaf_id, "tasks")?;
+                self.known.borrow_mut().insert(leaf_id.clone());
+                v.tasks.extend(leaf);
+            }
+        }
+        Ok(v)
+    }
+
+    fn put_known(&self, kind: &str, data: &[u8]) -> Res<String> {
+        let id = hash_of(kind, data);
+        if !self.known.borrow().contains(&id) {
+            self.put(kind, data)?;
+            self.known.borrow_mut().insert(id.clone());
+        }
+        Ok(id)
+    }
+
+    pub fn put_view(&self, v: &View) -> Res<String> {
+        let mut leaves: BTreeMap<String, BTreeMap<&String, &Task>> = BTreeMap::new();
+        for (id, t) in &v.tasks {
+            let key = blake3::hash(id.as_bytes()).to_hex()[..2].to_string();
+            leaves.entry(key).or_default().insert(id, t);
+        }
+        let mut mids: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (key, leaf) in &leaves {
+            let id = self.put_known("tasks", &serde_json::to_vec(leaf)?)?;
+            mids.entry(key[..1].to_string()).or_default().insert(key[1..].to_string(), id);
+        }
+        let mut sv = StoredView { lines: v.lines.clone(), workspaces: v.workspaces.clone(), ..Default::default() };
+        for (k, mid) in &mids {
+            sv.task_pieces.insert(k.clone(), self.put_known("taskmap", &serde_json::to_vec(mid)?)?);
+        }
+        self.put_json("view", &sv)
     }
 
     pub fn view(&self) -> Res<View> {
@@ -412,12 +472,19 @@ impl Repo {
         if !f(&mut v)? {
             return Ok(parent);
         }
-        op.view = self.put_json("view", &v)?;
+        op.view = self.put_view(&v)?;
         op.parent = parent;
         op.time = now();
         op.author = whoami();
         let id = self.put_json("op", &op)?;
         write_atomic(&self.dir.join("head"), format!("{id}\n").as_bytes(), 0o644)?;
+        drop(_guard);
+        // Now and then, gather loose objects into a pack so their number stays bounded.
+        if id.starts_with("00") || id.starts_with("01") {
+            if let Ok(_p) = self.lock_named("pack.lock") {
+                let _ = self.pack_loose();
+            }
+        }
         Ok(id)
     }
 

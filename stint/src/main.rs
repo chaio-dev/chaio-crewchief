@@ -64,34 +64,41 @@ Work
   stint intent \"<intent>\"         Restate what this task is for
   stint save [-m label]           Name the current state (saving itself is automatic)
   stint checkpoints               Every saved state of this workspace
-  stint rewind <n|id>             Put the files back to a checkpoint
+  stint rewind <id|label|n>       Put the files back to a checkpoint
   stint sync                      Bring in what landed since you started
   stint sync --preview            Say what a sync would bring in and whether it conflicts
   stint resolve [path]            Declare a conflict settled (needed only when there are
                                   no markers to delete, or to overrule the marker test)
   stint fork [name]               Open a second attempt at the same task
   stint abandon -m \"<why>\"        Drop this attempt; the reason is kept for the next one
+                                  (no reason needed if nothing was changed)
   stint resume <change>           Reopen an abandoned attempt
 
 Prove and land
   stint check add <name> --run \"<cmd>\" [--inputs \"glob,glob\"] [--optional]
   stint check list | rm <name>
+  stint merge-rule add <pattern> union
+                                  Declare list-like files (changelogs, export lists) that
+                                  should keep both sides' added lines instead of conflicting
   stint verify [check...] [--rerun]   Run checks; unchanged inputs reuse their evidence
   stint land [-m \"<note>\"]          Sync, verify, and publish to the line atomically.
                                   The intent given to start is the title; -m adds a note.
                                   A change is known by one id (c...), printed when it lands.
 
 Understand
-  stint log                       What landed, why, and what proved it
+  stint log [-n count]            What landed, why, and what proved it (20 unless -n)
   stint show [change]             One landed change: its story and its diff
+  stint cat <file> [--at change]  A file as it is on the line, without opening a workspace
   stint why <file>[:line]         The change, intent and evidence behind a line of code
   stint tasks                     Every task and attempt, including abandoned ones
   stint find <words>              Search intents and abandon reasons
   stint workspaces                All open workspaces
 
 Fix mistakes
-  stint undo [op]                 Reverse your own last operation (or any one from stint ops)
-  stint ops                       The log of everything that has been done
+  stint undo [op]                 Reverse your own last operation (or one from stint ops).
+                                  Refused if later work depends on it; then use revert.
+                                  Someone else's operation needs --anyone.
+  stint ops [-n count]            The log of everything that has been done, and by whom
   stint revert <change>           Prepare the reverse of a landed change
 
 Share
@@ -127,6 +134,13 @@ fn run(cmd: &str, mut args: Vec<String>, cwd: &Path) -> Res<Out> {
     let c = Ctx { r, ws };
     let msg = take_opt(&mut args, &["-m", "--message"]).unwrap_or_default();
     let first = args.first().cloned().unwrap_or_default();
+    // An option stint does not know is refused, never silently ignored.
+    const KNOWN: &[&str] = &["--here", "--name", "--rerun", "--allow-check-change", "--preview", "--from", "-n", "--run", "--inputs", "--optional", "--anyone", "--at"];
+    if cmd != "start" && cmd != "abandon" && cmd != "save" && cmd != "find" && cmd != "intent" {
+        if let Some(bad) = args.iter().find(|a| a.starts_with('-') && a.len() > 1 && !KNOWN.contains(&a.split('=').next().unwrap_or(""))) {
+            return fail(format!("stint {cmd} has no option {bad}"), &["stint help"]);
+        }
+    }
     match cmd {
         "start" => {
             let here = take_flag(&mut args, "--here");
@@ -139,7 +153,7 @@ fn run(cmd: &str, mut args: Vec<String>, cwd: &Path) -> Res<Out> {
         "status" | "st" => cmd_status(&c),
         "diff" => {
             let from = take_opt(&mut args, &["--from"]).unwrap_or_default();
-            cmd_diff(&c, &args.first().cloned().unwrap_or_default(), &from)
+            cmd_diff(&c, &args, &from)
         }
         "intent" => cmd_intent(&c, &if msg.is_empty() { args.join(" ") } else { msg }),
         "save" | "snap" => cmd_save(&c, &if msg.is_empty() { args.join(" ") } else { msg }),
@@ -166,13 +180,21 @@ fn run(cmd: &str, mut args: Vec<String>, cwd: &Path) -> Res<Out> {
             verify::cmd_verify(&c, &args, rerun)
         }
         "check" | "checks" => verify::cmd_check(&c, &args),
+        "merge-rule" | "merge-rules" => verify::cmd_merge_rule(&c, &args),
         "land" => {
             let allow = take_flag(&mut args, "--allow-check-change");
             verify::cmd_land(&c, &if msg.is_empty() { args.join(" ") } else { msg }, allow)
         }
         "log" => history::cmd_log(&c, take_opt(&mut args, &["-n"]).and_then(|n| n.parse().ok()).unwrap_or(20)),
         "ops" => history::cmd_ops(&c, take_opt(&mut args, &["-n"]).and_then(|n| n.parse().ok()).unwrap_or(30)),
-        "undo" => history::cmd_undo(&c, &first),
+        "undo" => {
+            let anyone = take_flag(&mut args, "--anyone");
+            history::cmd_undo(&c, &args.first().cloned().unwrap_or_default(), anyone)
+        }
+        "cat" => {
+            let at = take_opt(&mut args, &["--at"]).unwrap_or_default();
+            history::cmd_cat(&c, &args.first().cloned().unwrap_or_default(), &at)
+        }
         "tasks" => history::cmd_tasks(&c),
         "find" => history::cmd_find(&c, &args.join(" ")),
         "why" => history::cmd_why(&c, &first),
@@ -192,7 +214,16 @@ pub fn dispatch(argv: Vec<String>, cwd: &Path) -> Res<Out> {
         return run("help", vec![], cwd);
     }
     let cmd = args.remove(0);
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return run("help", vec![], cwd);
+    }
     run(&cmd, args, cwd)
+}
+
+/// Prints without panicking when the reader has gone away (`stint log | head`).
+fn emit(s: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{s}");
 }
 
 fn main() {
@@ -210,15 +241,20 @@ fn main() {
                 if let Some(m) = d.as_object_mut() {
                     m.insert("ok".into(), json!(true));
                 }
-                println!("{d}");
+                emit(&d.to_string());
             } else {
-                println!("{}", o.text);
+                emit(&o.text);
             }
             std::process::exit(o.code);
         }
         Err(f) => {
             if as_json {
-                println!("{}", json!({"ok": false, "error": f.error, "next": f.next}));
+                let conflicts = LAST_CONFLICTS.with(|c| c.borrow().clone());
+                let mut d = json!({"ok": false, "error": f.error, "next": f.next});
+                if f.error.contains("conflict") && !conflicts.is_empty() {
+                    d["conflicts"] = json!(conflicts);
+                }
+                emit(&d.to_string());
             } else {
                 eprintln!("stint: {}", f.error);
                 if !f.next.is_empty() {

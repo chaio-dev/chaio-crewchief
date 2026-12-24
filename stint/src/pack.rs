@@ -223,7 +223,7 @@ pub fn cmd_fsck(r: &Repo) -> Res<Out> {
         }
     }
     for vh in &views {
-        match r.get_json::<View>(vh, "view") {
+        match r.get_view(vh) {
             Ok(v) => {
                 todo.extend(v.lines.values().cloned());
                 for w in v.workspaces.values() {

@@ -32,6 +32,16 @@ pub struct CheckDef {
 #[serde(default)]
 pub struct Config {
     pub checks: BTreeMap<String, CheckDef>,
+    /// File pattern to merge rule. The only rule so far is "union".
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub merge: BTreeMap<String, String>,
+}
+
+impl Config {
+    pub fn union_matcher(&self) -> Matcher {
+        let pats: Vec<&String> = self.merge.iter().filter(|(_, v)| v.as_str() == "union").map(|(k, _)| k).collect();
+        Matcher::new(&pats)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -268,6 +278,30 @@ pub fn cmd_check(c: &Ctx, args: &[String]) -> Res<Out> {
     }
 }
 
+pub fn cmd_merge_rule(c: &Ctx, args: &[String]) -> Res<Out> {
+    let (w, _) = c.snapshot("", true)?;
+    let path = Path::new(&w.path).join(CONFIG_FILE);
+    let mut cfg: Config = match fs::read(&path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| Fail { error: format!("{CONFIG_FILE} is not valid: {e}"), next: vec![] })?,
+        Err(_) => Config::default(),
+    };
+    match (args.first().map(|s| s.as_str()), args.get(1), args.get(2).map(|s| s.as_str())) {
+        (Some("add"), Some(pat), Some("union")) => {
+            cfg.merge.insert(pat.clone(), "union".into());
+        }
+        (Some("rm"), Some(pat), _) => {
+            cfg.merge.remove(pat);
+        }
+        (None, _, _) | (Some("list"), _, _) => {
+            let s: String = cfg.merge.iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
+            return out(if s.is_empty() { "No merge rules. Files that are lists can be declared with: stint merge-rule add \"CHANGELOG.md\" union".to_string() } else { s }, json!({"merge": cfg.merge}));
+        }
+        _ => return fail("usage: stint merge-rule add <pattern> union | rm <pattern> | list", &[]),
+    }
+    fs::write(&path, serde_json::to_string_pretty(&cfg)? + "\n")?;
+    out(format!("Merge rules written to {CONFIG_FILE}. They apply to everyone once this change lands."), json!({"merge": cfg.merge}))
+}
+
 /// Lands the workspace's change on its line: sync, prove, then swap one pointer.
 pub fn cmd_land(c: &Ctx, message: &str, allow_check_change: bool) -> Res<Out> {
     let pre_base = c.get_ws(&c.r.view()?)?.base;
@@ -277,6 +311,13 @@ pub fn cmd_land(c: &Ctx, message: &str, allow_check_change: bool) -> Res<Out> {
     // only verification needed, and many agents can do it at once.
     let mut ran_here: Vec<String> = vec![];
     {
+        let (w0, _) = c.snapshot("", true)?;
+        if !w0.conflicts.is_empty() {
+            return Err(Fail {
+                error: format!("cannot land yet.\n{}", conflict_text(&w0.conflicts)),
+                next: vec!["edit the conflicted files and delete the markers".into(), "stint land".into()],
+            });
+        }
         let (w, _) = c.sync()?;
         if w.conflicts.is_empty() {
             let flat = c.r.tree_of(&w.head)?;
@@ -441,22 +482,26 @@ pub fn cmd_land(c: &Ctx, message: &str, allow_check_change: bool) -> Res<Out> {
 /// Moves the home directory forward to a new line state. This happens only
 /// when it cannot surprise anyone: no file that changed on the line has been
 /// touched in the home directory.
-pub fn fast_forward_home(c: &Ctx, line: &str, old_tip: &str, new_tip: &str) -> Res<bool> {
+pub fn fast_forward_home(c: &Ctx, line: &str, _old_tip: &str, _new_tip: &str) -> Res<bool> {
+    // Whoever gets here last brings home all the way to the current tip, so
+    // home cannot be left behind by landings that finish out of order.
+    let _turn = c.r.lock_named("home.lock")?;
     let v = c.r.view()?;
     let Some(home) = v.workspaces.get("home").cloned() else { return Ok(true) };
-    if home.line != line || home.base == new_tip {
+    let new_tip = &v.lines.get(line).cloned().unwrap_or_default();
+    if home.line != line || home.base == *new_tip {
         return Ok(true);
     }
     let path = Path::new(&home.path);
-    if home.base != old_tip || !path.is_dir() || !home.conflicts.is_empty() {
+    if !path.is_dir() || !home.conflicts.is_empty() {
         return Ok(false);
     }
     let (flat, _) = c.r.scan(path, "home")?;
-    let (old, new) = (c.r.tree_of(old_tip)?, c.r.tree_of(new_tip)?);
+    let (old, new) = (c.r.tree_of(&home.base)?, c.r.tree_of(new_tip)?);
     if diff_flat(&old, &new).iter().any(|ch| flat.get(&ch.path) != old.get(&ch.path)) {
         return Ok(false);
     }
     let hc = Ctx { r: c.r.clone(), ws: "home".into() };
     let (w, _) = hc.sync_as(true)?;
-    Ok(w.conflicts.is_empty() && w.base == new_tip)
+    Ok(w.conflicts.is_empty() && w.base == *new_tip)
 }

@@ -122,7 +122,7 @@ pub fn cmd_init(dir: &Path) -> Res<Out> {
         Workspace { name: "home".into(), path: dir.to_string_lossy().into(), line: "main".into(), base: ch.clone(), head: ch, ..Default::default() },
     );
     let mut op = Op::new("init", "Create repository");
-    op.view = r.put_json("view", &v)?;
+    op.view = r.put_view(&v)?;
     op.time = now();
     op.author = whoami();
     let id = r.put_json("op", &op)?;
@@ -199,6 +199,7 @@ impl Ctx {
             author: whoami(),
             time: now(),
             conflicts: left.clone(),
+            base: w.base.clone(),
             ..Default::default()
         };
         let ch = self.r.put_json("commit", &cm)?;
@@ -306,6 +307,9 @@ fn base_of_attempt(r: &Repo, head: &str, fallback: &str) -> String {
         let Ok(cm) = r.commit(&h) else { break };
         if cm.kind != "snapshot" {
             return h;
+        }
+        if !cm.base.is_empty() {
+            return cm.base;
         }
         if cm.message.starts_with("Sync onto ") && cm.parents.len() > 1 {
             return cm.parents[1].clone();
@@ -450,7 +454,7 @@ pub fn cmd_intent(c: &Ctx, intent: &str) -> Res<Out> {
     out(format!("Task {} is now: {intent}", w.task), json!({"task": w.task, "intent": intent}))
 }
 
-pub fn cmd_diff(c: &Ctx, only: &str, from: &str) -> Res<Out> {
+pub fn cmd_diff(c: &Ctx, paths: &[String], from: &str) -> Res<Out> {
     let (w, _) = c.snapshot("", true)?;
     let from_tree = if from.is_empty() {
         c.r.tree_of(&w.base)?
@@ -465,7 +469,18 @@ pub fn cmd_diff(c: &Ctx, only: &str, from: &str) -> Res<Out> {
             None => return fail(format!("no checkpoint in this workspace matches {from:?}"), &["stint checkpoints"]),
         }
     };
-    let (text, files) = c.r.render_diff(&from_tree, &c.r.tree_of(&w.head)?, only)?;
+    let head = c.r.tree_of(&w.head)?;
+    let (mut text, mut files) = (String::new(), vec![]);
+    let all = [String::new()];
+    for only in if paths.is_empty() { &all[..] } else { paths } {
+        let (t, f) = c.r.render_diff(&from_tree, &head, only)?;
+        if !t.is_empty() {
+            text += &t;
+            text.push('\n');
+        }
+        files.extend(f);
+    }
+    let text = text.trim_end().to_string();
     let shown = if text.is_empty() { "No changes.".to_string() } else { text.clone() };
     out(shown, json!({"files": files, "diff": text}))
 }
@@ -495,7 +510,8 @@ fn checkpoints(c: &Ctx, w: &Workspace, limit: usize) -> Res<Vec<Checkpoint>> {
             break;
         }
         let parent = cm.parents.first().cloned().unwrap_or_default();
-        let changed = c.r.diff_trees(&base_tree, &cm.tree)?.len();
+        let own_base = if cm.base.is_empty() { base_tree.clone() } else { c.r.commit(&cm.base)?.tree };
+        let changed = c.r.diff_trees(&own_base, &cm.tree)?.len();
         let label = if cm.message.is_empty() { "(automatic)".to_string() } else { cm.message };
         list.push(Checkpoint { full: h, time: cm.time, label, changed });
         h = parent;
@@ -512,7 +528,7 @@ pub fn cmd_checkpoints(c: &Ctx) -> Res<Out> {
         s += &format!("{i:<3} {}  {}  {} file(s) differ from the line  {}\n", short(&cp.full), cp.time, cp.changed, cp.label);
         data.push(json!({"n": i, "id": short(&cp.full), "time": cp.time, "files_changed": cp.changed, "label": cp.label}));
     }
-    s += "Go back with: stint rewind <id>   (numbers work too, but they shift with every save)\nCompare with now: stint diff --from <id>";
+    s += "Go back with: stint rewind <id or label>   (numbers work too, but they shift with every save)\nCompare with now: stint diff --from <id>";
     out(s, json!({"checkpoints": data}))
 }
 
@@ -521,10 +537,18 @@ pub fn cmd_rewind(c: &Ctx, target: &str) -> Res<Out> {
     let cps = checkpoints(c, &w, usize::MAX)?;
     let found = match target.parse::<usize>() {
         Ok(n) if n < cps.len() && target.len() < 6 => Some(cps[n].full.clone()),
-        _ => cps.iter().find(|cp| cp.full.starts_with(target) && target.len() >= 4).map(|cp| cp.full.clone()),
+        _ => cps
+            .iter()
+            .find(|cp| cp.full.starts_with(target) && target.len() >= 4)
+            .or_else(|| cps.iter().find(|cp| cp.label != "(automatic)" && cp.label.contains(target)))
+            .map(|cp| cp.full.clone()),
     };
     let Some(full) = found else { return fail(format!("no checkpoint in this workspace matches {target:?}"), &["stint checkpoints"]) };
     let tc = c.r.commit(&full)?;
+    // A checkpoint belongs with the line state it was taken against. Going
+    // back to it must also go back to that base, or work that landed since
+    // would look like something this workspace deleted.
+    let target_base = if tc.kind != "snapshot" { full.clone() } else if tc.base.is_empty() { base_of_attempt(&c.r, &full, &w.base) } else { tc.base.clone() };
     let cur = c.r.tree_of(&w.head)?;
     let to = c.r.get_tree(&tc.tree)?;
     c.r.materialize(Path::new(&w.path), &cur, &to)?;
@@ -538,6 +562,7 @@ pub fn cmd_rewind(c: &Ctx, target: &str) -> Res<Out> {
         message: format!("Rewind to {}", short(&full)),
         author: whoami(),
         time: now(),
+        base: target_base.clone(),
         conflicts: tc.conflicts.clone(),
         ..Default::default()
     };
@@ -545,13 +570,15 @@ pub fn cmd_rewind(c: &Ctx, target: &str) -> Res<Out> {
     c.r.update(Op::new("rewind", format!("Rewind {} to {}", w.name, short(&full))).ws(&w.name), |v| {
         let Some(cw) = v.workspaces.get_mut(&c.ws) else { return fail("the workspace disappeared", &[]) };
         cw.head = ch.clone();
+        cw.base = target_base.clone();
         cw.conflicts = tc.conflicts.clone();
         let w2 = cw.clone();
         set_attempt(v, &w2, |a| a.head = ch.clone());
         Ok(true)
     })?;
     out(
-        format!("Rewound {} to checkpoint {} ({} file(s) restored). The state you left is checkpoint 1.", w.name, short(&full), diff_flat(&cur, &to).len()),
+        format!("Rewound {} to checkpoint {} ({} file(s) restored). The state you left is checkpoint 1.{}", w.name, short(&full), diff_flat(&cur, &to).len(),
+            if target_base != w.base { "\nThat checkpoint was taken before your last sync, so this workspace is behind the line again; stint sync brings it forward." } else { "" }),
         json!({"workspace": w.name, "checkpoint": short(&full)}),
     )
 }
@@ -570,12 +597,21 @@ impl Ctx {
         if tip == w.base {
             return Ok((w, false));
         }
+        if !w.conflicts.is_empty() {
+            // Merging again over unsettled markers would nest them.
+            return Err(Fail {
+                error: format!("the line has moved again, but this workspace still has conflicts from the last sync. Settle those first.\n{}", conflict_text(&w.conflicts)),
+                next: vec!["edit the conflicted files and delete the markers".into(), "stint sync".into()],
+            });
+        }
         let ours = self.r.tree_of(&w.head)?;
         let m = self.r.merge_trees(&self.r.tree_of(&w.base)?, &ours, &self.r.tree_of(&tip)?, "this workspace", &format!("line {}", w.line))?;
         self.r.materialize(Path::new(&w.path), &ours, &m.tree)?;
         let tree = self.r.put_tree(&m.tree)?;
-        let mut conflicts = w.conflicts.clone();
-        conflicts.extend(m.conflicts);
+        let conflicts = m.conflicts.clone();
+        for h in &m.hints {
+            eprintln!("hint: {h}");
+        }
         let cm = Commit {
             kind: "snapshot".into(),
             tree,
@@ -585,6 +621,7 @@ impl Ctx {
             message: format!("Sync onto {}", short(&tip)),
             author: whoami(),
             time: now(),
+            base: tip.clone(),
             conflicts: conflicts.clone(),
             ..Default::default()
         };
@@ -621,7 +658,13 @@ pub fn clear_workspace_dir(path: &Path) {
     }
 }
 
+thread_local! {
+    /// The conflicts behind the latest refusal, for machine-readable output.
+    pub static LAST_CONFLICTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub fn conflict_text(conflicts: &[String]) -> String {
+    LAST_CONFLICTS.with(|c| *c.borrow_mut() = conflicts.to_vec());
     let mut s = format!("{} conflict(s) were saved, not lost:\n", conflicts.len());
     for cf in conflicts {
         s += &format!("  {cf}\n");
@@ -636,7 +679,7 @@ pub fn cmd_sync_preview(c: &Ctx) -> Res<Out> {
     let v = c.r.view()?;
     let tip = v.lines.get(&w.line).cloned().unwrap_or_default();
     if tip == w.base {
-        return out(format!("Already up to date with line {}.", w.line), json!({"moved": false, "conflicts": [], "incoming_files": []}));
+        return out(format!("Already up to date with line {}.", w.line), json!({"line_moved": false, "changed": false, "conflicts": [], "incoming_files": []}));
     }
     let (base, theirs) = (c.r.tree_of(&w.base)?, c.r.tree_of(&tip)?);
     let m = c.r.merge_trees(&base, &c.r.tree_of(&w.head)?, &theirs, "this workspace", &format!("line {}", w.line))?;
@@ -654,7 +697,7 @@ pub fn cmd_sync_preview(c: &Ctx) -> Res<Out> {
         }
     }
     s += "\nNothing was changed.";
-    out(s, json!({"moved": true, "conflicts": m.conflicts, "incoming_files": files}))
+    out(s, json!({"line_moved": true, "changed": false, "conflicts": m.conflicts, "incoming_files": files}))
 }
 
 pub fn cmd_sync(c: &Ctx) -> Res<Out> {
@@ -691,13 +734,15 @@ pub fn cmd_resolve(c: &Ctx, paths: &[String]) -> Res<Out> {
 }
 
 pub fn cmd_abandon(c: &Ctx, reason: &str) -> Res<Out> {
-    if reason.trim().is_empty() {
+    let (w, _) = c.snapshot("", true)?;
+    let untouched = c.r.commit(&w.head)?.tree == c.r.commit(&w.base)?.tree;
+    if reason.trim().is_empty() && !untouched {
         return fail(
             "say why, so the next attempt does not repeat this",
             &["stint abandon -m \"The cache made cold starts slower: 40ms -> 90ms\""],
         );
     }
-    let (w, _) = c.snapshot("", true)?;
+    let reason = if reason.trim().is_empty() { "closed without changes" } else { reason };
     if w.task.is_empty() {
         return fail("this workspace has no task to abandon", &["stint rewind <checkpoint>   (to discard edits)"]);
     }

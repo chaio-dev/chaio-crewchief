@@ -425,3 +425,109 @@ fn agents_can_drive_it_over_mcp() {
     assert_eq!(lines[3]["result"]["isError"], true);
     assert!(!lines[3]["result"]["structuredContent"]["next"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn rewinding_past_a_sync_takes_the_base_back_too() {
+    let d = repo("rewind-sync");
+    let (w1, w2) = (start(&d, "Mine"), start(&d, "Theirs"));
+    fs::write(w1.join("b.txt"), "mine\n").unwrap();
+    let before = js(&w1, &["save", "-m", "before sync"])["checkpoint"].as_str().unwrap().to_string();
+    fs::write(w2.join("a.txt"), "ONE\ntwo\nthree\nfour\nfive\n").unwrap();
+    ok(&w2, &["land"]);
+    ok(&w1, &["sync"]);
+    ok(&w1, &["rewind", &before]);
+    let st = js(&w1, &["status"]);
+    let changed: Vec<&str> = st["changes"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
+    assert_eq!(changed, vec!["b.txt"], "landed work by others must not show up as my deletion");
+    assert_eq!(st["behind"], true);
+    ok(&w1, &["land"]);
+    assert_eq!(read(d.join("a.txt")), "ONE\ntwo\nthree\nfour\nfive\n");
+    assert_eq!(read(d.join("b.txt")), "mine\n");
+}
+
+#[test]
+fn unsettled_conflicts_are_never_merged_over() {
+    let d = repo("nest");
+    let (w1, w2, w3) = (start(&d, "One"), start(&d, "Two"), start(&d, "Three"));
+    for (w, v) in [(&w1, "AAA"), (&w2, "BBB"), (&w3, "CCC")] {
+        fs::write(w.join("a.txt"), format!("one\n{v}\nthree\nfour\nfive\n")).unwrap();
+    }
+    ok(&w1, &["land"]);
+    bad(&w2, &["land"]);
+    ok(&w3, &["abandon", "-m", "not needed"]);
+    let w4 = start(&d, "Four");
+    fs::write(w4.join("a.txt"), "one\nAAA\nthree\nfour\nFIVE\n").unwrap();
+    ok(&w4, &["land"]);
+    // The line moved again while w2 still has markers: land and sync must refuse, not nest.
+    let r = js(&w2, &["land"]);
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["conflicts"].as_array().unwrap().len(), 1, "{r}");
+    bad(&w2, &["sync"]);
+    assert_eq!(read(w2.join("a.txt")).matches("<<<<<<<").count(), 1);
+    fs::write(w2.join("a.txt"), "one\nAAA+BBB\nthree\nfour\nfive\n").unwrap();
+    ok(&w2, &["land"]);
+    assert_eq!(read(d.join("a.txt")), "one\nAAA+BBB\nthree\nfour\nFIVE\n");
+}
+
+#[test]
+fn undo_is_all_or_nothing_and_respects_ownership() {
+    let d = repo("undo-safe");
+    let w = start(&d, "First");
+    fs::write(w.join("b.txt"), "first\n").unwrap();
+    ok(&w, &["land"]);
+    let first_op = js(&d, &["ops"])["operations"][0]["id"].as_str().unwrap().to_string();
+    let w = start(&d, "Second");
+    fs::write(w.join("a.txt"), "second\n").unwrap();
+    ok(&w, &["land"]);
+    // Later work was built on the first landing: undo refuses and changes nothing.
+    let before = ok(&d, &["tasks"]);
+    let r = bad(&d, &["undo", &first_op]);
+    assert!(r.contains("stint revert"), "{r}");
+    assert_eq!(ok(&d, &["tasks"]), before);
+    assert_eq!(read(d.join("b.txt")), "first\n");
+    // Another agent cannot undo it by accident.
+    let o = Command::new(env!("CARGO_BIN_EXE_stint")).args(["undo"]).current_dir(&d).env("STINT_HUMAN", "tester").env("STINT_AGENT", "someone-else").output().unwrap();
+    assert!(!o.status.success());
+    let last = js(&d, &["ops"])["operations"][0]["id"].as_str().unwrap().to_string();
+    let o = Command::new(env!("CARGO_BIN_EXE_stint")).args(["undo", &last]).current_dir(&d).env("STINT_HUMAN", "tester").env("STINT_AGENT", "someone-else").output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--anyone"));
+}
+
+#[test]
+fn list_files_can_be_declared_union_and_appends_no_longer_conflict() {
+    let d = repo("union");
+    fs::write(d.join("CHANGELOG.md"), "# Changes\n\n- first\n").unwrap();
+    ok(&d, &["merge-rule", "add", "CHANGELOG.md", "union"]);
+    ok(&d, &["land", "-m", "Changelog is a list"]);
+    let spaces: Vec<PathBuf> = (0..5).map(|i| start(&d, &format!("Entry {i}"))).collect();
+    for (i, w) in spaces.iter().enumerate() {
+        let mut s = read(w.join("CHANGELOG.md"));
+        s += &format!("- entry {i}\n");
+        fs::write(w.join("CHANGELOG.md"), s).unwrap();
+    }
+    for w in &spaces {
+        ok(w, &["land"]);
+    }
+    let text = read(d.join("CHANGELOG.md"));
+    for i in 0..5 {
+        assert_eq!(text.matches(&format!("- entry {i}\n")).count(), 1, "{text}");
+    }
+    // Without the rule the same thing is a conflict, and reverting an entry in the middle is clean.
+    let change = js(&d, &["log", "-n", "50"])["history"][2]["change"].as_str().unwrap().to_string();
+    let rv = js(&d, &["revert", &change]);
+    assert_eq!(rv["conflicts"].as_array().unwrap().len(), 0, "{rv}");
+    ok(Path::new(rv["path"].as_str().unwrap()), &["land"]);
+    assert_eq!(read(d.join("CHANGELOG.md")).matches("- entry").count(), 4);
+}
+
+#[test]
+fn the_line_can_be_read_without_a_workspace() {
+    let d = repo("cat");
+    let w = start(&d, "Change b");
+    fs::write(w.join("b.txt"), "new bee\n").unwrap();
+    let ch = js(&w, &["land"])["change"].as_str().unwrap().to_string();
+    fs::write(d.join("b.txt"), "local edit in home\n").unwrap();
+    assert_eq!(ok(&d, &["cat", "b.txt"]), "new bee\n");
+    assert_eq!(ok(&d, &["cat", "b.txt", "--at", &ch]), "new bee\n");
+    assert!(bad(&d, &["log", "--all"]).contains("no option"));
+}

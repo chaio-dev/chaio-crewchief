@@ -73,12 +73,12 @@ pub fn cmd_ops(c: &Ctx, limit: usize) -> Res<Out> {
     while !id.is_empty() && data.len() < limit {
         let op = c.r.op(&id)?;
         if !op.auto {
-            s += &format!("{}  {}  {:<9} {}\n", short(&id), op.time, op.kind, op.desc);
+            s += &format!("{}  {}  {:<9} {}  ({})\n", short(&id), op.time, op.kind, op.desc, op.author);
             data.push(json!({"id": short(&id), "time": op.time, "kind": op.kind, "desc": op.desc, "by": op.author.to_string()}));
         }
         id = op.parent;
     }
-    s += "Reverse any of these with: stint undo <id>";
+    s += "Reverse one with: stint undo <id>   More history: stint ops -n <count>";
     out(s, json!({"operations": data}))
 }
 
@@ -106,14 +106,8 @@ fn unapply<V: Clone + PartialEq>(cur: &mut BTreeMap<String, V>, before: &BTreeMa
     }
 }
 
-pub fn cmd_undo(c: &Ctx, target: &str) -> Res<Out> {
+pub fn cmd_undo(c: &Ctx, target: &str, anyone: bool) -> Res<Out> {
     // Save every workspace first, so undo can never be the thing that loses work.
-    let v0 = c.r.view()?;
-    for (name, w) in &v0.workspaces {
-        if Path::new(&w.path).is_dir() {
-            let _ = Ctx { r: c.r.clone(), ws: name.clone() }.snapshot("", true);
-        }
-    }
     let head = c.r.head_id()?;
     let (tid, top) = if target.is_empty() {
         // With many agents in one repository, "the last operation" means the
@@ -144,21 +138,52 @@ pub fn cmd_undo(c: &Ctx, target: &str) -> Res<Out> {
     if top.parent.is_empty() {
         return fail("the creation of the repository cannot be undone", &[]);
     }
+    if top.author != whoami() && !anyone {
+        return fail(
+            format!("that operation was done by {} ({}). Undoing someone else's work needs to be deliberate.", top.author, top.desc),
+            &[&format!("stint undo {} --anyone", short(&tid)), "stint revert <change>   (for a landed change: reverses it without rewriting what happened)"],
+        );
+    }
     let after = c.r.view_of(&top)?;
     let before = c.r.view_of(&c.r.op(&top.parent)?)?;
+    // Save the directories this undo will touch first, so undo can never be
+    // the thing that loses work.
+    let v0 = c.r.view()?;
+    for (name, w) in &v0.workspaces {
+        let touched = before.workspaces.get(name) != after.workspaces.get(name) || name == "home" || *name == c.ws;
+        if touched && Path::new(&w.path).is_dir() {
+            let _ = Ctx { r: c.r.clone(), ws: name.clone() }.snapshot("", true);
+        }
+    }
     let mut skipped = vec![];
     let mut pre = View::default();
     let mut post = View::default();
     let mut op = Op::new("undo", format!("Undo: {}", top.desc));
     op.undid = tid.clone();
+    // All or nothing: an operation is reversed completely or not at all, so
+    // the record can never describe half of it.
     c.r.update(op, |cur| {
         pre = cur.clone();
         unapply(&mut cur.lines, &before.lines, &after.lines, "line", &mut skipped);
         unapply(&mut cur.workspaces, &before.workspaces, &after.workspaces, "workspace", &mut skipped);
         unapply(&mut cur.tasks, &before.tasks, &after.tasks, "task", &mut skipped);
+        if !skipped.is_empty() {
+            return Ok(false);
+        }
         post = cur.clone();
         Ok(true)
     })?;
+    if !skipped.is_empty() {
+        let landed = top.kind == "land";
+        let mut next = vec!["stint ops".to_string()];
+        if landed {
+            next.insert(0, format!("stint revert {}   (reverses the change as a new change; history stays true)", top.desc.split(&[' ', ':'][..]).nth(1).unwrap_or("<change>")));
+        }
+        return Err(Fail {
+            error: format!("cannot undo \"{}\": {} changed again afterwards, so reversing it would overwrite later work. Nothing was changed.", top.desc, skipped.join(", ")),
+            next,
+        });
+    }
     // Make the directories on disk agree with the restored view.
     let names: BTreeSet<&String> = pre.workspaces.keys().chain(post.workspaces.keys()).collect();
     for name in names {
@@ -187,17 +212,11 @@ pub fn cmd_undo(c: &Ctx, target: &str) -> Res<Out> {
         }
     }
     let mut s = format!("Undid: {}", top.desc);
-    if !skipped.is_empty() {
-        s += &format!(
-            "\nLeft alone because they changed afterwards: {}.\nFor a landed change that others have built on, use: stint revert <change>",
-            skipped.join(", ")
-        );
-    }
     if !stale.is_empty() {
         s += "\nThe home directory has its own edits and still includes the undone state. Run stint sync there to drop it.";
     }
     s += "\nThis undo is itself in the log (stint ops) and can be undone.";
-    out(s, json!({"undid": short(&tid), "desc": top.desc, "skipped": skipped}))
+    out(s, json!({"undid": short(&tid), "desc": top.desc}))
 }
 
 pub fn cmd_tasks(c: &Ctx) -> Res<Out> {
@@ -389,6 +408,31 @@ pub fn cmd_why(c: &Ctx, spec: &str) -> Res<Out> {
     out(s, json!({"path": path, "ranges": ranges, "origins": origins}))
 }
 
+/// Prints a file as it is on the line, or as it was at a landed change.
+pub fn cmd_cat(c: &Ctx, path: &str, at: &str) -> Res<Out> {
+    if path.is_empty() {
+        return fail("name a file", &["stint cat src/main.rs", "stint cat src/main.rs --at <change>"]);
+    }
+    let v = c.r.view()?;
+    let line = v.workspaces.get(&c.ws).map(|w| w.line.clone()).unwrap_or_else(|| "main".into());
+    let tip = v.lines.get(&line).cloned().unwrap_or_default();
+    let commit = if at.is_empty() {
+        c.r.commit(&tip)?
+    } else {
+        match c.r.first_parents(tip, usize::MAX)?.into_iter().find(|(id, cm)| cm.change == at || (at.len() >= 4 && id.starts_with(at))) {
+            Some((_, cm)) => cm,
+            None => return fail(format!("no landed change on line {line} matches {at:?}"), &["stint log"]),
+        }
+    };
+    match c.r.file_at(&commit, path)? {
+        Some(e) => {
+            let text = String::from_utf8_lossy(&c.r.blob(&e.h)?).to_string();
+            out(text.clone(), json!({"path": path, "content": text}))
+        }
+        None => fail(format!("{path} is not on line {line}{}", if at.is_empty() { String::new() } else { format!(" at {at}") }), &[]),
+    }
+}
+
 /// Shows one landed change: its story and its diff.
 pub fn cmd_show(c: &Ctx, what: &str) -> Res<Out> {
     let v = c.r.view()?;
@@ -409,6 +453,16 @@ pub fn cmd_show(c: &Ctx, what: &str) -> Res<Out> {
 /// Opens a workspace holding the reverse of a landed change. Landing that
 /// workspace is the revert; published history is never edited.
 pub fn cmd_revert(c: &Ctx, what: &str) -> Res<Out> {
+    for _ in 0..20 {
+        match revert_once(c, what) {
+            Err(f) if f.error == "the line moved" => continue,
+            other => return other,
+        }
+    }
+    fail("the line kept moving while preparing the revert; try again", &[])
+}
+
+fn revert_once(c: &Ctx, what: &str) -> Res<Out> {
     let v = c.r.view()?;
     let line = v.workspaces.get(&c.ws).map(|w| w.line.clone()).unwrap_or_else(|| "main".into());
     let tip = v.lines.get(&line).cloned().unwrap_or_default();
@@ -432,6 +486,7 @@ pub fn cmd_revert(c: &Ctx, what: &str) -> Res<Out> {
         message: format!("Reverse of {}", short(id)),
         author: whoami(),
         time: now(),
+        base: tip.clone(),
         conflicts: m.conflicts.clone(),
         ..Default::default()
     };
@@ -439,7 +494,7 @@ pub fn cmd_revert(c: &Ctx, what: &str) -> Res<Out> {
     let mut made = Workspace::default();
     c.r.update(Op::new("revert", intent.clone()), |v| {
         if v.lines.get(&line) != Some(&tip) {
-            return fail("the line moved; run the revert again", &[]);
+            return fail("the line moved", &[]);
         }
         let mut nm = format!("revert-{}", if cm.change.is_empty() { short(id) } else { &cm.change });
         let want = nm.clone();
@@ -458,9 +513,11 @@ pub fn cmd_revert(c: &Ctx, what: &str) -> Res<Out> {
     })?;
     c.create_workspace_dir(&made)?;
     let mut s = format!("Prepared the reverse of {} in workspace {}\n  {}\nRun stint land there to publish the revert; the line's checks apply to it like any change.", if cm.change.is_empty() { short(id) } else { &cm.change }, made.name, made.path);
+    let data = json!({"workspace": made.name, "path": made.path, "task": task.id, "change": change, "conflicts": m.conflicts});
     if !m.conflicts.is_empty() {
         s += "\n";
         s += &conflict_text(&m.conflicts);
+        return attention(out(s, data));
     }
-    out(s, json!({"workspace": made.name, "path": made.path, "task": task.id, "change": change, "conflicts": m.conflicts}))
+    out(s, data)
 }

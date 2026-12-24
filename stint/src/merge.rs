@@ -96,6 +96,13 @@ pub fn split_lines(s: &str) -> Vec<&str> {
 /// are taken from that side. Regions changed differently on both sides are
 /// written with conflict markers; the second value counts them.
 pub fn merge3(base: &str, ours: &str, theirs: &str, ours_label: &str, theirs_label: &str) -> (String, usize) {
+    merge3_with(base, ours, theirs, ours_label, theirs_label, false)
+}
+
+/// With `union`, regions changed on both sides keep both sides' lines (the
+/// other side's first) instead of becoming a conflict. That is the right rule
+/// for files that are lists: changelogs, export lists, registries.
+pub fn merge3_with(base: &str, ours: &str, theirs: &str, ours_label: &str, theirs_label: &str, union: bool) -> (String, usize) {
     let (o, a, b) = (split_lines(base), split_lines(ours), split_lines(theirs));
     let (ma, mb) = (lcs_match(&o, &a), lcs_match(&o, &b));
     let mut out = String::new();
@@ -106,6 +113,30 @@ pub fn merge3(base: &str, ours: &str, theirs: &str, ours_label: &str, theirs_lab
             out.push_str(&ac.concat());
         } else if oc == ac {
             out.push_str(&bc.concat());
+        } else if ac.len() >= oc.len() && !oc.is_empty() && ac[..oc.len()] == *oc {
+            // We only added lines after this region; their change to the region stands.
+            out.push_str(&bc.concat());
+            out.push_str(&ac[oc.len()..].concat());
+        } else if ac.len() >= oc.len() && !oc.is_empty() && ac[ac.len() - oc.len()..] == *oc {
+            out.push_str(&ac[..ac.len() - oc.len()].concat());
+            out.push_str(&bc.concat());
+        } else if bc.len() >= oc.len() && !oc.is_empty() && bc[..oc.len()] == *oc {
+            // They only added lines after this region; our change to the region stands.
+            out.push_str(&ac.concat());
+            out.push_str(&bc[oc.len()..].concat());
+        } else if bc.len() >= oc.len() && !oc.is_empty() && bc[bc.len() - oc.len()..] == *oc {
+            out.push_str(&bc[..bc.len() - oc.len()].concat());
+            out.push_str(&ac.concat());
+        } else if union {
+            let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            for l in bc.iter().chain(ac.iter()) {
+                if seen.insert(l) {
+                    out.push_str(l);
+                    if !l.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
         } else {
             conflicts += 1;
             let block = |ls: &[&str]| {
@@ -155,13 +186,16 @@ pub fn merge3(base: &str, ours: &str, theirs: &str, ours_label: &str, theirs_lab
 pub struct MergeResult {
     pub tree: Flat,
     pub conflicts: Vec<String>,
+    pub hints: Vec<String>,
 }
 
 impl Repo {
     /// Three-way merge of whole trees. It never fails: conflicts are written
     /// into the result and listed.
     pub fn merge_trees(&self, base: &Flat, ours: &Flat, theirs: &Flat, ours_label: &str, theirs_label: &str) -> Res<MergeResult> {
-        let mut res = MergeResult { tree: Flat::new(), conflicts: vec![] };
+        // Merge rules come from the line's side, so a workspace cannot grant itself a looser rule.
+        let union = crate::verify::config_of(self, theirs).map(|c| c.union_matcher()).unwrap_or_default();
+        let mut res = MergeResult { tree: Flat::new(), conflicts: vec![], hints: vec![] };
         let paths: BTreeSet<&String> = base.keys().chain(ours.keys()).chain(theirs.keys()).collect();
         for p in paths {
             let (b, o, t) = (base.get(p), ours.get(p), theirs.get(p));
@@ -204,12 +238,15 @@ impl Repo {
                     res.conflicts.push(format!("{p} (binary file changed on both sides; kept ours)"));
                     continue;
                 }
-                let (merged, n) = merge3(&bs, &os, &ts, ours_label, theirs_label);
+                let (merged, n) = merge3_with(&bs, &os, &ts, ours_label, theirs_label, union.matches(p));
                 let h = self.put("blob", merged.as_bytes())?;
                 let mode = if b.map(|e| e.m == o.m).unwrap_or(false) { t.m.clone() } else { o.m.clone() };
                 res.tree.insert(p.clone(), Entry { m: mode, h });
                 if n > 0 {
                     res.conflicts.push(format!("{p} ({n} conflicting region(s), marked in the file)"));
+                    if bs.is_empty() || merged.contains("||||||| common ancestor\n=======") {
+                        res.hints.push(format!("{p}: both sides only added lines at the same place. If this file is a list, say so once and it will merge by itself from then on: stint merge-rule add \"{p}\" union"));
+                    }
                 }
             }
         }

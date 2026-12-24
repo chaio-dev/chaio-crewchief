@@ -13,7 +13,7 @@ use std::path::Path;
 fn remote_repo(path: &Path) -> Repo {
     let inner = path.join(".stint");
     let dir = if inner.join("head").exists() { inner } else { path.to_path_buf() };
-    Repo { root: path.to_path_buf(), dir, trees: Default::default(), packs: Default::default() }
+    Repo { root: path.to_path_buf(), dir, trees: Default::default(), packs: Default::default(), known: Default::default() }
 }
 
 fn copy_dir_missing(src: &Path, dst: &Path, nested: bool) -> Res<usize> {
@@ -149,7 +149,7 @@ pub fn cmd_push(c: &Ctx, remote: &str) -> Res<Out> {
         v.tasks = local.tasks.clone();
         moved = v.lines.keys().cloned().collect();
         let mut op = Op::new("push", "Receive first push");
-        op.view = rr.put_json("view", &v)?;
+        op.view = rr.put_view(&v)?;
         op.time = now();
         op.author = whoami();
         let id = rr.put_json("op", &op)?;
@@ -224,7 +224,7 @@ pub fn cmd_pull(c: &Ctx, remote: &str) -> Res<Out> {
         let th = c.r.put_tree(tree)?;
         let task = Task { id: new_id("t"), intent: format!("Merge line {line} from {remote}"), created: now(), by: whoami(), attempts: vec![] };
         let change = new_id("c");
-        let snap = Commit { kind: "snapshot".into(), tree: th, parents: vec![lt.clone()], change: change.clone(), task: task.id.clone(), message: "Merge with conflicts".into(), author: whoami(), time: now(), conflicts: conflicts.clone(), ..Default::default() };
+        let snap = Commit { kind: "snapshot".into(), tree: th, parents: vec![lt.clone()], change: change.clone(), task: task.id.clone(), message: "Merge with conflicts".into(), author: whoami(), time: now(), base: lt.clone(), conflicts: conflicts.clone(), ..Default::default() };
         let sh = c.r.put_json("commit", &snap)?;
         snaps.push((line.clone(), lt.clone(), rt.clone(), task, change, sh, conflicts.clone()));
     }
@@ -303,7 +303,7 @@ pub fn cmd_clone(remote: &str, dest: &str) -> Res<Out> {
     v.tasks = rv.tasks.clone();
     v.workspaces.insert("home".into(), Workspace { name: "home".into(), path: dest_path.to_string_lossy().into(), line: "main".into(), base: tip.clone(), head: tip.clone(), ..Default::default() });
     let mut op = Op::new("init", format!("Clone from {remote}"));
-    op.view = r.put_json("view", &v)?;
+    op.view = r.put_view(&v)?;
     op.time = now();
     op.author = whoami();
     let id = r.put_json("op", &op)?;
